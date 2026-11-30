@@ -1739,11 +1739,14 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         # TODO the hack below overrides the mesh_total_nb_frames from queue entry
         self.mesh_total_nb_frames = shape.get("num_cols") * shape.get("num_rows") # mesh_total_nb_frames
 
-        # 下面这行代码不对，mesh_range_param[0]与[1]对应react传过来在mxcube画布上的绝对长宽，与zoom无关，而mesh_range应该与zoom有关
-        # self.mesh_range = {"horizontal_range": mesh_range_param[0]*2, "vertical_range": mesh_range_param[1]*2}
-        # 改为直接根据格子*50来计算
-        self.mesh_range = {"horizontal_range": shape.get("num_cols")*50, "vertical_range": shape.get("num_rows")*50}
+        diff = HWR.beamline.diffractometer
+        px_per_mm_y, px_per_mm_z = diff.getCalibrationData(diff.zoomMotor.get_value())
 
+        # 前端网格宽高（像素） -> 物理尺寸（微米）
+        cell_w_um = (shape.get("cell_width") / px_per_mm_y) * 1000.0
+        cell_h_um = (shape.get("cell_height") / px_per_mm_z) * 1000.0
+
+        self.mesh_range = {"horizontal_range": shape.get("num_cols") * cell_w_um,"vertical_range": shape.get("num_rows") * cell_h_um,}
         self.mesh_center = mesh_center_param
 
         self.shape = shape
