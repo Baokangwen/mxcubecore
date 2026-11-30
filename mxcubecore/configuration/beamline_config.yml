@@ -35,6 +35,7 @@ _objects:
 
     - beam: beam_info.xml
     - transmission: bl19u/transmission.xml
+    # - transmission: transmission.xml
     - flux: flux.xml
     - cryo: cryo.xml
     - energy: bl19u/energy.xml
