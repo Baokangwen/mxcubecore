@@ -1742,11 +1742,14 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         diff = HWR.beamline.diffractometer
         px_per_mm_y, px_per_mm_z = diff.getCalibrationData(diff.zoomMotor.get_value())
 
-        # 前端网格宽高（像素） -> 物理尺寸（微米）
-        cell_w_um = (shape.get("cell_width") / px_per_mm_y) * 1000.0
-        cell_h_um = (shape.get("cell_height") / px_per_mm_z) * 1000.0
+        # 前端 cell_width / cell_height 本身单位就是微米 (um)，直接加上间距即可
+        cell_w_um = shape.get("cell_width", 50.0) + shape.get("cell_h_space", 0.0)
+        cell_h_um = shape.get("cell_height", 50.0) + shape.get("cell_v_space", 0.0)
 
-        self.mesh_range = {"horizontal_range": shape.get("num_cols") * cell_w_um,"vertical_range": shape.get("num_rows") * cell_h_um,}
+        self.mesh_range = {
+            "horizontal_range": shape.get("num_cols") * cell_w_um,
+            "vertical_range": shape.get("num_rows") * cell_h_um,
+        }
         self.mesh_center = mesh_center_param
 
         self.shape = shape
