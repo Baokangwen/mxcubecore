@@ -27,6 +27,7 @@ class SimpleDozor(AbstractOnlineProcessing):
         # 用于 X-ray Centring 同步等待 Dozor 完成
         self.processing_done_event = Event()
         self.processing_done_event.set()
+        self.done_event = self.processing_done_event
 
     def init(self):
         AbstractOnlineProcessing.init(self)
@@ -45,6 +46,7 @@ class SimpleDozor(AbstractOnlineProcessing):
             self.lib_cbf = "/home/dozor_test/dozor_example/xds-zcbf.so"
 
         self.detector_hwobj = self.getObjectByRole("detector")
+        self.done_event = self.processing_done_event
 
     def _get_dozor_library(self, template):
         """
@@ -177,6 +179,7 @@ class SimpleDozor(AbstractOnlineProcessing):
         }
         self.results_aligned = {}
         self.results_clean = {"heatmap": {}}
+        self._raw_grid = None
 
         # 1. 智能判断参数类型
         is_mesh = False
@@ -192,7 +195,93 @@ class SimpleDozor(AbstractOnlineProcessing):
                 "SimpleDozor: Input is OBJECT (Standard Scan)"
             )
             self.data_collection = data_collection
-            self.prepare_processing()
+            try:
+                # 1. 用临时代理包装 Grid，不污染原画布对象，同时补齐父类所需字段
+                raw_grid = getattr(self.data_collection, "grid", None)
+                if raw_grid is None:
+                    selected = HWR.beamline.sample_view.get_selected_shapes()
+                    grids = HWR.beamline.sample_view.get_grids()
+                    raw_grid = selected[0] if selected else (grids[-1] if grids else None)
+
+                if raw_grid is not None:
+                    self._raw_grid = raw_grid
+                    class _GridProxy:
+                        def __init__(self, grid):
+                            self._grid = grid
+                        def get_properties(self):
+                            props = dict(self._grid.as_dict())
+                            props.setdefault("xOffset", 0.0)
+                            props.setdefault("yOffset", 0.0)
+                            props.setdefault("reversing_rotation", props.get("cell_count_fun") == "zig-zag")
+                            return props
+                        def __getattr__(self, name):
+                            return getattr(self._grid, name)
+
+                    self.data_collection.grid = _GridProxy(raw_grid)
+
+                acq = self.data_collection.acquisitions[0]
+                orig_num_images = acq.acquisition_parameters.num_images
+                try:
+                    if raw_grid is not None:
+                        grid_dict = raw_grid.as_dict()
+                        total_frames = int(grid_dict.get("steps_x", 1)) * int(grid_dict.get("steps_y", 1))
+                        if total_frames > 0:
+                            acq.acquisition_parameters.num_images = total_frames
+                    self.prepare_processing()
+                finally:
+                    acq.acquisition_parameters.num_images = orig_num_images
+                self.results_raw = {
+                    "score": {},
+                    "spots_num": {},
+                    "spots_resolution": {},
+                }
+                self.results_aligned = {}
+                # 2. 修正 BL19U1 真实路径 (/ramdisk) 与 10001 偏移、总帧数
+                path_template = acq.path_template
+                orig_dir = path_template.directory
+                if "RAW_DATA" in orig_dir:
+                    proposal_user = f"{HWR.beamline.session.proposal_code}{HWR.beamline.session.proposal_number}"
+                    sub_dir = orig_dir.split("RAW_DATA")[1].replace("//", "/").lstrip("/")
+                    if sub_dir.startswith(proposal_user):
+                        real_dir = os.path.normpath(os.path.join("/ramdisk", sub_dir))
+                    else:
+                        real_dir = os.path.normpath(os.path.join("/ramdisk", proposal_user, sub_dir))
+                else:
+                    real_dir = orig_dir
+
+                prefix = path_template.base_prefix
+                run_num = path_template.run_number
+                start_num = acq.acquisition_parameters.first_image
+                real_start = 10000 + start_num if start_num < 10000 else start_num
+
+                self.params_dict["first_image_num"] = real_start
+                self.params_dict["template"] = os.path.join(
+                    real_dir, f"{prefix}_{run_num}_?????.cbf"
+                )
+                if "steps_x" in self.params_dict and "steps_y" in self.params_dict:
+                    self.params_dict["images_num"] = (
+                        int(self.params_dict["steps_x"]) * int(self.params_dict["steps_y"])
+                    )
+
+                logging.getLogger("HWR").info(
+                    f"SimpleDozor: Fixed template={self.params_dict['template']}, "
+                    f"first={self.params_dict['first_image_num']}, "
+                    f"nimages={self.params_dict['images_num']}"
+                )
+            except Exception as e:
+                import traceback
+                logging.getLogger("HWR").error(
+                    f"SimpleDozor: prepare_processing failed: {e}\n{traceback.format_exc()}"
+                )
+                try:
+                    self.set_processing_status("Failed")
+                except Exception:
+                    pass
+                self.started = False
+                self.processing_done_event.set()
+                if hasattr(self, "done_event") and self.done_event is not None:
+                    self.done_event.set()
+                return
             is_mesh = True
 
         # 2. 生成配置文件
@@ -207,6 +296,8 @@ class SimpleDozor(AbstractOnlineProcessing):
             self.set_processing_status("Failed")
             self.started = False
             self.processing_done_event.set()
+            if hasattr(self, "done_event") and self.done_event is not None:
+                self.done_event.set()
             return
 
         # 3. 构造命令
@@ -221,7 +312,24 @@ class SimpleDozor(AbstractOnlineProcessing):
         logging.getLogger("HWR").info(
             f"SimpleDozor: Executing CMD: {' '.join(cmd)}"
         )
+        
+        first_img = int(self.params_dict.get("first_image_num", 1))
+        template = str(self.params_dict.get("template", ""))
+        first_file = template.replace("?????", f"{first_img:05d}") if "?????" in template else template
 
+        logging.getLogger("HWR").info(f"SimpleDozor: Waiting for first image: {first_file}")
+        wait_start = time.time()
+        while not (os.path.exists(first_file) and os.path.getsize(first_file) > 0):
+            if time.time() - wait_start > 90:
+                logging.getLogger("HWR").error(f"SimpleDozor: Timeout waiting for {first_file}")
+                self.set_processing_status("Failed")
+                self.started = False
+                self.processing_done_event.set()
+                if hasattr(self, "done_event") and self.done_event is not None:
+                    self.done_event.set()
+                return
+            gevent.sleep(0.5)
+        gevent.sleep(0.5)
         # 4. 启动进程
         process = None
         try:
@@ -244,6 +352,8 @@ class SimpleDozor(AbstractOnlineProcessing):
             self.set_processing_status("Failed")
             self.started = False
             self.processing_done_event.set()
+            if hasattr(self, "done_event") and self.done_event is not None:
+                self.done_event.set()
             if process is not None:
                 try:
                     process.kill()
@@ -414,7 +524,31 @@ class SimpleDozor(AbstractOnlineProcessing):
                 logging.getLogger("HWR").info(
                     f"WebPacket[{web_key}]: {data_packet}"
                 )
+    def _push_grid_result(self):
+        """将热力图结果写入真实的 Grid 对象并触发 newGridResult 推送到前端"""
+        try:
+            grid = getattr(self, "_raw_grid", None)
+            if grid is None:
+                selected = HWR.beamline.sample_view.get_selected_shapes()
+                grids = HWR.beamline.sample_view.get_grids()
+                grid = selected[0] if selected else (grids[-1] if grids else None)
+            if grid is None:
+                return
 
+            # 键转为字符串，避免 mxcube3 的 to_camel() 处理 int 键时异常
+            heatmap_str = {
+                str(k): v for k, v in self.results_clean.get("heatmap", {}).items()
+            }
+            payload = {"heatmap": heatmap_str}
+
+            if hasattr(grid, "set_result"):
+                grid.set_result(payload)
+            else:
+                grid.result = payload
+
+            HWR.beamline.sample_view.emit("newGridResult", grid)
+        except Exception as e:
+            logging.getLogger("HWR").error(f"SimpleDozor: Push grid result error: {e}")
     def _monitor_output(self, process):
         """
         【完整流程监控】
@@ -429,20 +563,33 @@ class SimpleDozor(AbstractOnlineProcessing):
         try:
             # 1. 初始信号构建
             try:
-                dc_params = HWR.beamline.collect.current_dc_parameters
-                osc_seq = dc_params["oscillation_sequence"][0]
+                dc_params = HWR.beamline.collect.current_dc_parameters or {}
+                osc_seq = dc_params.get("oscillation_sequence", [{}])[0]
                 run_number = dc_params.get("fileinfo", {}).get("run_number", 1)
 
-                num_cols = osc_seq.get("number_of_lines", 1)
-                total_images = osc_seq.get("number_of_images", 0)
+                num_cols = int(
+                    self.params_dict.get(
+                        "steps_x", osc_seq.get("number_of_lines", 1)
+                    )
+                )
+                num_rows = int(self.params_dict.get("steps_y", 0))
+                if num_rows <= 0:
+                    total_images = int(
+                        self.params_dict.get(
+                            "images_num", osc_seq.get("number_of_images", 0)
+                        )
+                    )
+                    num_rows = int(total_images / num_cols) if num_cols > 0 else 1
+                    if num_rows <= 0:
+                        num_rows = 1
+
                 mesh_range = osc_seq.get("mesh_range", (0, 0))
-
-                num_rows = int(total_images / num_cols) if num_cols > 0 else 1
-                if num_rows == 0:
-                    num_rows = 1
-
-                width_mm = mesh_range[0] / 1000.0
-                height_mm = mesh_range[1] / 1000.0
+                width_mm = float(
+                    self.params_dict.get("dx_mm", mesh_range[0] / 1000.0)
+                )
+                height_mm = float(
+                    self.params_dict.get("dy_mm", mesh_range[1] / 1000.0)
+                )
 
                 # 获取 Pixels per MM
                 try:
@@ -489,6 +636,8 @@ class SimpleDozor(AbstractOnlineProcessing):
             # 3. 循环解析
             try:
                 for line in process.stdout:
+                    if line.strip():
+                        logging.getLogger("HWR").info(f"[DOZOR STDOUT] {line.strip()}")
                     if "|" in line and "image" not in line and "SPOTS" not in line:
                         try:
                             clean_line = line.replace("|", " ")
@@ -533,6 +682,7 @@ class SimpleDozor(AbstractOnlineProcessing):
                                         "processingResultsUpdate",
                                         (False, update_payload),
                                     )
+                                    self._push_grid_result()
                                     gevent.sleep(0.01)
 
                         except Exception:
@@ -555,20 +705,28 @@ class SimpleDozor(AbstractOnlineProcessing):
             final_payload["id"] = run_number
 
             self.emit("processingResultsUpdate", (True, final_payload))
+            self._push_grid_result()
             self.emit("processingFinished")
             self.set_processing_status("Success")
+            
 
         finally:
             # 无论正常结束还是异常退出，都确保释放同步事件，避免 X-ray Centring 死锁
             self.started = False
             self.processing_done_event.set()
+            if hasattr(self, "done_event") and self.done_event is not None:
+                self.done_event.set()
 
     def set_processing_status(self, status):
-        # 封装状态设置，兼容新旧接口
         if self.data_collection is not None and hasattr(
             self.data_collection, "set_online_processing_results"
         ):
-            AbstractOnlineProcessing.set_processing_status(self, status)
+            try:
+                AbstractOnlineProcessing.set_processing_status(self, status)
+            except Exception as e:
+                logging.getLogger("HWR").warning(
+                    f"SimpleDozor: Ignored parent store_processing_results error: {e}"
+                )
         else:
             logging.getLogger("HWR").info(
                 f"SimpleDozor: Processing Status -> {status}"

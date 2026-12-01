@@ -222,10 +222,6 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                 new_motors = dict(motors)
                 new_motors["phiz"] = motors["phiz"] + v_range_mm
                 self.current_dc_parameters["motors"] = new_motors
-                # 如果 mesh_center 是独立字典，同步更新，避免后面被旧值覆盖
-                if isinstance(getattr(self, "mesh_center", None), dict) and self.mesh_center is not motors:
-                    if self.mesh_center.get("phiz") is not None:
-                        self.mesh_center["phiz"] += v_range_mm
         print("[Data collection info] ,current_dc_parameters of motors: ", self.current_dc_parameters["motors"])
         log = logging.getLogger("user_level_log")
         log.info("Collection: Preparing to collect")
@@ -1720,6 +1716,7 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         # take image from server
         # HWR.beamline.sample_view._camera.take_snapshot(filename)
         logging.getLogger("HWR").debug("_take_crystal_snapshot() in BL19U1Collect.py")
+        os.makedirs(os.path.dirname(filename), exist_ok=True)
         HWR.beamline.sample_view._camera.takeSnapshot(filename)
         # pass
 
@@ -2100,11 +2097,11 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         detCover = DetCover()
         detCover.closeDetCover()
         HWR.beamline.detector.disarm()
-        if self.current_dc_parameters["experiment_type"] == "Mesh":
-            # disable stream interface
-            # stop spot finding
-            HWR.beamline.detector.disable_stream()
-            self.stop_spot_finder()
+        # if self.current_dc_parameters["experiment_type"] == "Mesh":
+        #     # disable stream interface
+        #     # stop spot finding
+        #     HWR.beamline.detector.disable_stream()
+        #     self.stop_spot_finder()
         if self.data_collect_task is not None:
             self.data_collect_task.kill(block=False)
         logging.getLogger("HWR").error("Collection stopped")

@@ -232,6 +232,10 @@ class DataCollectionQueueEntry(BaseQueueEntry):
                     HWR.beamline.collect.set_helical(False)
                     HWR.beamline.collect.set_mesh(False)
                     HWR.beamline.collect.set_fast_characterisation(False)
+
+                if dc.experiment_type is EXPERIMENT_TYPE.MESH:
+                    dc.run_online_processing = "Mesh"
+                    
                 if (
                     dc.run_online_processing
                     and acq_1.acquisition_parameters.num_images > 4
