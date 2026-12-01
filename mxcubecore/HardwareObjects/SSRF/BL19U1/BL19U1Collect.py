@@ -172,7 +172,7 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         Descript. : go to middle of grid shape
         """
         logging.getLogger("HWR").info("[COLLECT] Moving to center position")
-        shape = HWR.beamline.sample_view.get_selected_shapes()[0].as_dict()
+        shape = self._get_mesh_shape()
         # screen_coord has top-left corner point and then center point
         x = shape.get("screen_coord")[2]
         y = shape.get("screen_coord")[3]
@@ -185,6 +185,15 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
               % (x, y) + str(center_positions))
 
         self.move_motors(center_positions)
+    
+    def _get_mesh_shape(self):
+        selected_shapes = HWR.beamline.sample_view.get_selected_shapes()
+        if selected_shapes:
+            return selected_shapes[0].as_dict()
+        grids = HWR.beamline.sample_view.get_grids()
+        if grids:
+            return grids[-1].as_dict()
+        raise RuntimeError("No grid found in SampleView for mesh scan.")
 
     # ---------------------------------------------------------
     # refactor do_collect
@@ -206,6 +215,17 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         如果是raster scan方式收集，则current_dc_parameters of motors中的phiz位置和sampx位置会根据画的矩形而改变
         """
         print("get in do_collect method**************************************")
+        if self.current_dc_parameters.get("experiment_type") == "Mesh" and getattr(self, "mesh_range", None):
+            v_range_mm = self.mesh_range["vertical_range"] / 1000.0
+            motors = self.current_dc_parameters.get("motors")
+            if motors and motors.get("phiz") is not None:
+                new_motors = dict(motors)
+                new_motors["phiz"] = motors["phiz"] + v_range_mm
+                self.current_dc_parameters["motors"] = new_motors
+                # 如果 mesh_center 是独立字典，同步更新，避免后面被旧值覆盖
+                if isinstance(getattr(self, "mesh_center", None), dict) and self.mesh_center is not motors:
+                    if self.mesh_center.get("phiz") is not None:
+                        self.mesh_center["phiz"] += v_range_mm
         print("[Data collection info] ,current_dc_parameters of motors: ", self.current_dc_parameters["motors"])
         log = logging.getLogger("user_level_log")
         log.info("Collection: Preparing to collect")
@@ -910,7 +930,8 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
             )
             det = HWR.beamline.detector
             latency_time = det.get_deadtime()
-            shape = HWR.beamline.sample_view.get_selected_shapes()[0].as_dict()
+            # shape = HWR.beamline.sample_view.get_selected_shapes()[0].as_dict()
+            shape = self._get_mesh_shape()
             self.width = "cell_width"
             range_x = shape.get("num_cols") * shape.get(self.width) / 1000.0
             range_y = shape.get("num_rows") * shape.get("cell_height") / 1000.0
@@ -938,8 +959,9 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                 # [关键修改] 不再偏移！不再计算几何中心！
                 # 我们认为 start_phiy 就是扫描的起始点
                 # ========================================================
+                v_range_mm = self.mesh_range["vertical_range"] / 1000.0
                 center_phiy = start_phiy
-                center_phiz = start_phiz 
+                center_phiz = start_phiz + v_range_mm
 
                 # 6. 赋值回 real_center
                 if isinstance(real_center, dict):
@@ -987,7 +1009,8 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         ]
         if self.current_dc_parameters.get("experiment_type") == "Mesh":
             # shape_id = self.get_current_shape_id()
-            shape = HWR.beamline.sample_view.get_selected_shapes()[0].as_dict()
+            # shape = HWR.beamline.sample_view.get_selected_shapes()[0].as_dict()
+            shape = self._get_mesh_shape()
             num_cols = shape.get("num_cols")
             num_rows = shape.get("num_rows")
             num_images = num_cols * num_rows
@@ -1731,7 +1754,16 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         # TODO the hack below overrides the num_lines from queue entry
         # that is correct for MD2 but not for MD3
         # a better implementation would be to fix the value in the set_dc_params
-        shape = HWR.beamline.sample_view.get_selected_shapes()[0].as_dict()
+        # shape = HWR.beamline.sample_view.get_selected_shapes()[0].as_dict()
+        selected_shapes = HWR.beamline.sample_view.get_selected_shapes()
+        if selected_shapes:
+            shape = selected_shapes[0].as_dict()
+        else:
+            grids = HWR.beamline.sample_view.get_grids()
+            if grids:
+                shape = grids[-1].as_dict()
+            else:
+                return
         logging.getLogger("HWR.MX3").info("There's sample_view.get_selected_shapes()[0].as_dict() from BL19U1Collect beneath ")
         logging.getLogger("HWR.MX3").info(shape)
         self.mesh_num_lines = shape.get("num_cols")  # total_nb_frames is bad

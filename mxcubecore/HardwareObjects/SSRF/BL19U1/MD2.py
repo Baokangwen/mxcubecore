@@ -370,24 +370,11 @@ class MD2(Microdiff.Microdiff):
         """
         num_rows =  mesh_total_nb_frames / mesh_num_lines
         params = "%0.3f\t" % (end - start)
-        # Set positive pitch to move phiz towards the top because it starts from grid top left corner
-        # params += "%0.3f\t" % (mesh_range["vertical_range"] / 1000.0)   # TODO check why BIOMAX used to pass micrometers
-        # # Set negative pitch to move CT towards the left because it starts from grid top left corner
-        # params += "%0.3f\t" % (mesh_range["horizontal_range"] / 1000.0)
-
-        #感觉 上面两个参数前后顺序反了
-        # params += "%0.3f\t" % (mesh_range["horizontal_range"] / 1000.0)   # TODO check why BIOMAX used to pass micrometers
-        # # Set negative pitch to move CT towards the left because it starts from grid top left corner
-        # params += "%0.3f\t" % (mesh_range["vertical_range"] / 1000.0)
-        #改，放大两倍,20240507,改回，不放大了
-        params += "%0.3f\t" % (mesh_range["horizontal_range"] / 1000.0)  # TODO check why BIOMAX used to pass micrometers
-        # Set negative pitch to move CT towards the left because it starts from grid top left corner
-        params += "%0.3f\t" % (mesh_range["vertical_range"] / 1000.0)
+        params += "%0.3f\t" % (mesh_range["horizontal_range"] / 1000.0)
+        params += "%0.3f\t" % (-mesh_range["vertical_range"] / 1000.0)
         params += "%0.3f\t" % start
-        # params += "%0.3f\t" % positions["phiy"]
-        # params += "%0.3f\t" % mesh_center_topRightPoint_phiy    #改
         params += "%0.3f\t" % positions["phiy"]
-        params += "%0.3f\t" % (positions["phiz"])
+        params += "%0.3f\t" % positions["phiz"]
         params += "%0.3f\t" % positions["sampx"]
         params += "%0.3f\t" % positions["sampy"]
         params += "%d\t" % num_rows
