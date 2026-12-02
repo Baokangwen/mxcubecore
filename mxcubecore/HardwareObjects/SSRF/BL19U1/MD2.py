@@ -583,15 +583,16 @@ class MD2(Microdiff.Microdiff):
         phiy_value = self.centringPhiy.get_value() #AlignmentY左右移动，左-右+
         phiz_value = self.centringPhiz.get_value() #AlignmentZ代替centringY上下移动，下-上+
 
-        phiy = phiy_value - (self.centringPhiy.direction * dx)
+        phiy = phiy_value + (self.centringPhiy.direction * dx)
         phiz = phiz_value + (self.centringPhiz.direction * dy)
 
         # phiy = -phiy
 
-        sampx = -self.centringSamplex.direction * self.centringSamplex.get_value()
-        sampy = self.centringSampley.direction * self.centringSampley.get_value()
-        # import pdb
-        # pdb.set_trace()
+        # sampx = -self.centringSamplex.direction * self.centringSamplex.get_value()
+        # sampy = self.centringSampley.direction * self.centringSampley.get_value()
+        sampx = self.centringSamplex.get_value()
+        sampy = self.centringSampley.get_value()
+        
         dict = {
             "phi": round(self.centringPhi.get_value()),
             "phiz": round(phiz, 4), #centringY上下移动，下-上+
@@ -698,7 +699,8 @@ class MD2(Microdiff.Microdiff):
         dir_y = self.centringPhiy.direction
         if dir_y == 0: dir_y = 1 # 防止除以0
         
-        dx = (curr_phiy - grid_phiy) / dir_y
+        # dx = (curr_phiy - grid_phiy) / dir_y
+        dx = (grid_phiy - curr_phiy) / dir_y
 
         # 对应: phiz = phiz_value + (direction * dy)
         # 推导: dy = (phiz - phiz_value) / direction

@@ -216,11 +216,15 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         """
         print("get in do_collect method**************************************")
         if self.current_dc_parameters.get("experiment_type") == "Mesh" and getattr(self, "mesh_range", None):
+            h_range_mm = self.mesh_range["horizontal_range"] / 1000.0
             v_range_mm = self.mesh_range["vertical_range"] / 1000.0
             motors = self.current_dc_parameters.get("motors")
-            if motors and motors.get("phiz") is not None:
+            if motors:
                 new_motors = dict(motors)
-                new_motors["phiz"] = motors["phiz"] + v_range_mm
+                if motors.get("phiy") is not None:
+                    new_motors["phiy"] = motors["phiy"] - h_range_mm
+                if motors.get("phiz") is not None:
+                    new_motors["phiz"] = motors["phiz"] + v_range_mm
                 self.current_dc_parameters["motors"] = new_motors
         print("[Data collection info] ,current_dc_parameters of motors: ", self.current_dc_parameters["motors"])
         log = logging.getLogger("user_level_log")
@@ -955,8 +959,9 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                 # [关键修改] 不再偏移！不再计算几何中心！
                 # 我们认为 start_phiy 就是扫描的起始点
                 # ========================================================
+                h_range_mm = self.mesh_range["horizontal_range"] / 1000.0
                 v_range_mm = self.mesh_range["vertical_range"] / 1000.0
-                center_phiy = start_phiy
+                center_phiy = start_phiy - h_range_mm
                 center_phiz = start_phiz + v_range_mm
 
                 # 6. 赋值回 real_center
