@@ -434,10 +434,58 @@ class SimpleDozor(AbstractOnlineProcessing):
             pass
         return True
 
+    def _get_grid_dimensions(self):
+        """获取前端网格的真实列数 (num_cols) 和行数 (num_rows)"""
+        num_cols = int(self.params_dict.get("steps_x", 0) or 0)
+        num_rows = int(self.params_dict.get("steps_y", 0) or 0)
+
+        if (num_cols <= 0 or num_rows <= 0) and getattr(self, "_raw_grid", None) is not None:
+            gd = self._raw_grid.as_dict()
+            num_cols = int(gd.get("num_cols", 0) or 0)
+            num_rows = int(gd.get("num_rows", 0) or 0)
+
+        if num_cols <= 0:
+            num_cols = 1
+        if num_rows <= 0:
+            total = int(self.params_dict.get("images_num", 1) or 1)
+            num_rows = max(1, total // num_cols)
+
+        return num_cols, num_rows
+
+    def _map_frame_to_ui(self, frame_idx):
+        """
+        将物理扫描帧序号 (0-based，从右下角开始、右->左、下->上蛇形)
+        180° 旋转映射为前端网格坐标 (ui_row, ui_col) 和 1-based web_key
+        """
+        num_cols, num_rows = self._get_grid_dimensions()
+
+        phys_line = frame_idx // num_cols
+        pos_in_line = frame_idx % num_cols
+
+        # 垂直方向翻转：物理从下往上 -> UI 从上往下
+        ui_row = (num_rows - 1) - phys_line
+
+        # 水平方向：物理第 0 行 右->左，第 1 行 左->右（奇数行蛇形反向）
+        if phys_line % 2 == 0:
+            ui_col = (num_cols - 1) - pos_in_line
+        else:
+            ui_col = pos_in_line
+
+        # 边界保护
+        ui_row = max(0, min(num_rows - 1, ui_row))
+        ui_col = max(0, min(num_cols - 1, ui_col))
+
+        # 换算为前端 DrawGridPlugin.js (zig-zag) 的 1-based 键
+        if self._is_zigzag() and (ui_row % 2 == 1):
+            web_key = ui_row * num_cols + (num_cols - ui_col)
+        else:
+            web_key = ui_row * num_cols + (ui_col + 1)
+
+        return ui_row, ui_col, web_key
     def _calc_screen_coords(self, relative_index):
         """
         计算屏幕坐标 (用于点击移动和 X-ray Centring 自动对中)
-        已兼容 zig-zag 蛇形扫描
+        已包含物理轨迹 -> 前端网格的 180° 旋转对齐
         """
         try:
             diff = HWR.beamline.diffractometer
@@ -446,10 +494,7 @@ class SimpleDozor(AbstractOnlineProcessing):
 
             osc_seq = collect.current_dc_parameters["oscillation_sequence"][0]
             mesh_range = osc_seq.get("mesh_range")
-            num_lines = osc_seq.get("number_of_lines")
-            total_images = osc_seq.get("number_of_images")
-
-            if not mesh_range or not num_lines or not diff:
+            if not mesh_range or not diff:
                 return 0.0, 0.0
 
             px_per_mm_y, px_per_mm_z = diff.getCalibrationData(
@@ -457,17 +502,8 @@ class SimpleDozor(AbstractOnlineProcessing):
             )
             beam_x, beam_y = beam.get_beam_position_on_screen()
 
-            num_cols = num_lines
-            num_rows = int(total_images / num_cols)
-            if num_rows == 0:
-                num_rows = 1
-
-            row = int(relative_index / num_cols)
-            col = int(relative_index % num_cols)
-
-            # 蛇形扫描（zig-zag）时，奇数行反向
-            if self._is_zigzag() and (row % 2 == 1):
-                col = (num_cols - 1) - col
+            num_cols, num_rows = self._get_grid_dimensions()
+            row, col, _ = self._map_frame_to_ui(relative_index)
 
             width_mm = mesh_range[0] / 1000.0
             height_mm = mesh_range[1] / 1000.0
@@ -508,8 +544,8 @@ class SimpleDozor(AbstractOnlineProcessing):
             rgb_color = self._get_rgb_from_score(display_score)
             real_x, real_y = self._calc_screen_coords(i)
 
-            # Web Key (1-based index)
-            web_key = i + 1
+            # 180° 旋转映射后的 Web Key (1-based index)
+            _, _, web_key = self._map_frame_to_ui(i)
             data_packet = [display_score, rgb_color]
 
             # 填入 results_clean (前端看这个)
@@ -522,7 +558,7 @@ class SimpleDozor(AbstractOnlineProcessing):
 
             if i == start_index:
                 logging.getLogger("HWR").info(
-                    f"WebPacket[{web_key}]: {data_packet}"
+                    f"WebPacket[frame={i+1} -> cell={web_key}]: {data_packet}"
                 )
     def _push_grid_result(self):
         """将热力图结果写入真实的 Grid 对象并触发 newGridResult 推送到前端"""

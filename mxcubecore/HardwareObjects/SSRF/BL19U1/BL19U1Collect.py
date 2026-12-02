@@ -217,14 +217,16 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         print("get in do_collect method**************************************")
         if self.current_dc_parameters.get("experiment_type") == "Mesh" and getattr(self, "mesh_range", None):
             h_range_mm = self.mesh_range["horizontal_range"] / 1000.0
-            v_range_mm = self.mesh_range["vertical_range"] / 1000.0
+            cell_h_mm = getattr(self, "cell_h_um", 50.0) / 1000.0
+            num_rows = getattr(self, "mesh_num_rows", 1)
+            v_start_offset_mm = (num_rows - 0.5) * cell_h_mm #落在最底行中心，而非底边框
             motors = self.current_dc_parameters.get("motors")
             if motors:
                 new_motors = dict(motors)
                 if motors.get("phiy") is not None:
                     new_motors["phiy"] = motors["phiy"] - h_range_mm
                 if motors.get("phiz") is not None:
-                    new_motors["phiz"] = motors["phiz"] + v_range_mm
+                    new_motors["phiz"] = motors["phiz"] + v_start_offset_mm
                 self.current_dc_parameters["motors"] = new_motors
         print("[Data collection info] ,current_dc_parameters of motors: ", self.current_dc_parameters["motors"])
         log = logging.getLogger("user_level_log")
@@ -960,9 +962,11 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                 # 我们认为 start_phiy 就是扫描的起始点
                 # ========================================================
                 h_range_mm = self.mesh_range["horizontal_range"] / 1000.0
-                v_range_mm = self.mesh_range["vertical_range"] / 1000.0
+                cell_h_mm = getattr(self, "cell_h_um", 50.0) / 1000.0
+                num_rows = getattr(self, "mesh_num_rows", 1)
+                v_start_offset_mm = (num_rows - 0.5) * cell_h_mm
                 center_phiy = start_phiy - h_range_mm
-                center_phiz = start_phiz + v_range_mm
+                center_phiz = start_phiz + v_start_offset_mm
 
                 # 6. 赋值回 real_center
                 if isinstance(real_center, dict):
@@ -1213,8 +1217,8 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                     # 3. 计算物理步长 (微米)，避免除以零
                     mesh_range = getattr(self, "mesh_range", {"horizontal_range": num_cols*50, "vertical_range": num_rows*50})
                     # 如果只有 1 列/行，除数不能为 0
-                    step_h = mesh_range.get("horizontal_range", 50) / max(1, (num_cols - 1)) if num_cols > 1 else mesh_range.get("horizontal_range", 50)
-                    step_v = mesh_range.get("vertical_range", 50) / max(1, (num_rows - 1)) if num_rows > 1 else mesh_range.get("vertical_range", 50)
+                    step_h = getattr(self, "cell_w_um", 50.0)
+                    step_v = getattr(self, "cell_h_um", 50.0)
                     
                     # 4. 硬塞给后端的 JSON
                     self.current_dc_parameters["step_h"] = step_h
@@ -1741,22 +1745,17 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         self.mesh = mesh_on
 
     def set_mesh_scan_parameters(
-        self, num_lines, total_nb_frames, mesh_center_param, mesh_range_param,shape=None
+        self, num_lines, total_nb_frames, mesh_center_param, mesh_range_param, shape=None
     ):
         """
         sets the mesh scan parameters :
-         - vertcal range
+         - vertical range
          - horizontal range
          - nb lines
          - nb frames per line
-         - invert direction (boolean)  # NOT YET DONE
+         - invert direction (boolean)
          此处的shape是从data_collection.py中手动传输过来的
-         """
-
-        # TODO the hack below overrides the num_lines from queue entry
-        # that is correct for MD2 but not for MD3
-        # a better implementation would be to fix the value in the set_dc_params
-        # shape = HWR.beamline.sample_view.get_selected_shapes()[0].as_dict()
+        """
         selected_shapes = HWR.beamline.sample_view.get_selected_shapes()
         if selected_shapes:
             shape = selected_shapes[0].as_dict()
@@ -1766,30 +1765,41 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                 shape = grids[-1].as_dict()
             else:
                 return
-        logging.getLogger("HWR.MX3").info("There's sample_view.get_selected_shapes()[0].as_dict() from BL19U1Collect beneath ")
+
+        logging.getLogger("HWR.MX3").info(
+            "There's sample_view.get_selected_shapes()[0].as_dict() from BL19U1Collect beneath "
+        )
         logging.getLogger("HWR.MX3").info(shape)
-        self.mesh_num_lines = shape.get("num_cols")  # total_nb_frames is bad
 
-        # TODO the hack below overrides the mesh_total_nb_frames from queue entry
-        self.mesh_total_nb_frames = shape.get("num_cols") * shape.get("num_rows") # mesh_total_nb_frames
+        num_cols = int(shape.get("num_cols"))
+        num_rows = int(shape.get("num_rows"))
 
-        diff = HWR.beamline.diffractometer
-        px_per_mm_y, px_per_mm_z = diff.getCalibrationData(diff.zoomMotor.get_value())
+        # 保持与当前 MD2.py 除数约定一致，同时缓存真实行列数供后续计算使用
+        self.mesh_num_lines = num_cols
+        self.mesh_total_nb_frames = num_cols * num_rows
+        self.mesh_num_cols = num_cols
+        self.mesh_num_rows = num_rows
 
-        # 前端 cell_width / cell_height 本身单位就是微米 (um)，直接加上间距即可
+        # 前端 cell_width / cell_height 单位本身就是微米 (um)，加上间距并缓存单格尺寸
         cell_w_um = shape.get("cell_width", 50.0) + shape.get("cell_h_space", 0.0)
         cell_h_um = shape.get("cell_height", 50.0) + shape.get("cell_v_space", 0.0)
+        self.cell_w_um = cell_w_um
+        self.cell_h_um = cell_h_um
 
+        # 水平飞扫覆盖全部格子宽度；垂直步进在 N 行中心之间只有 (N - 1) 个行间距
         self.mesh_range = {
-            "horizontal_range": shape.get("num_cols") * cell_w_um,
-            "vertical_range": shape.get("num_rows") * cell_h_um,
+            "horizontal_range": num_cols * cell_w_um,
+            "vertical_range": max(0, num_rows - 1) * cell_h_um,
         }
         self.mesh_center = mesh_center_param
-
         self.shape = shape
 
-        self.log.debug("set mesh scan params: nlines (columns) %d, total frames %d, range %s" % (self.mesh_num_lines , self.mesh_total_nb_frames, self.mesh_range))
+        self.log.debug(
+            "set mesh scan params: cols=%d, rows=%d, total_frames=%d, range=%s"
+            % (self.mesh_num_cols, self.mesh_num_rows, self.mesh_total_nb_frames, self.mesh_range)
+        )
         self.log.debug("set mesh scan params: " + str(self.mesh_center))
+
     def set_energy(self, value):
         logging.getLogger("HWR").info("[COLLECT] Setting beamline energy")
         HWR.beamline.energy.set_value(value)  # keV
@@ -2078,6 +2088,8 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                                                              0
                                                              )
         logging.getLogger("HWR").debug("the config[frame_time]: %d " %(config["frame_time"]))
+        is_mesh = self.current_dc_parameters["experiment_type"] == "Mesh"
+        mesh_lines = self.get_mesh_num_lines() if is_mesh else 0
         return HWR.beamline.detector.prepare_acquisition(0,
                                                          config["omega_start"],
                                                          config["omega_increment"],
@@ -2085,8 +2097,8 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                                                          0,
                                                          config["nimages"],
                                                          "",
-                                                         False,
-                                                         0
+                                                         is_mesh,
+                                                         mesh_lines,
                                                          )
 
 
