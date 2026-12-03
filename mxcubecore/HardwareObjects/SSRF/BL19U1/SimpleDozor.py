@@ -320,11 +320,17 @@ class SimpleDozor(AbstractOnlineProcessing):
 
         # 1. 先等采集端拍完图（_mesh_files_ready 变 True），期间绝对不碰 NFS 路径
         collect = HWR.beamline.collect
+        if not isinstance(data_collection, dict):
+            # run_processing 启动早于 do_collect，必须主动置 False，防止提前碰 NFS 触发 60 秒负缓存
+            collect._mesh_files_ready = False
+
         wait_start = time.time()
         if not getattr(collect, "_mesh_files_ready", True):
-            logging.getLogger("HWR").info("SimpleDozor: Waiting for detector acquisition to finish before checking NFS...")
+            logging.getLogger("HWR").info(
+                "SimpleDozor: Waiting for detector acquisition to finish before checking NFS..."
+            )
             while not getattr(collect, "_mesh_files_ready", True):
-                if time.time() - wait_start > 120:
+                if time.time() - wait_start > 600:
                     break
                 gevent.sleep(0.1)
 
