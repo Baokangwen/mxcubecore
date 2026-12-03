@@ -180,6 +180,7 @@ class SimpleDozor(AbstractOnlineProcessing):
         self.results_aligned = {}
         self.results_clean = {"heatmap": {}}
         self._raw_grid = None
+        self._cached_screen_calib = None
 
         # 1. 智能判断参数类型
         is_mesh = False
@@ -317,10 +318,21 @@ class SimpleDozor(AbstractOnlineProcessing):
         template = str(self.params_dict.get("template", ""))
         first_file = template.replace("?????", f"{first_img:05d}") if "?????" in template else template
 
-        logging.getLogger("HWR").info(f"SimpleDozor: Waiting for first image: {first_file}")
+        # 1. 先等采集端拍完图（_mesh_files_ready 变 True），期间绝对不碰 NFS 路径
+        collect = HWR.beamline.collect
         wait_start = time.time()
+        if not getattr(collect, "_mesh_files_ready", True):
+            logging.getLogger("HWR").info("SimpleDozor: Waiting for detector acquisition to finish before checking NFS...")
+            while not getattr(collect, "_mesh_files_ready", True):
+                if time.time() - wait_start > 120:
+                    break
+                gevent.sleep(0.1)
+
+        # 2. 拍完后再第一次查询 NFS 文件，不会命中 60 秒负缓存
+        logging.getLogger("HWR").info(f"SimpleDozor: Waiting for first image: {first_file}")
+        file_wait_start = time.time()
         while not (os.path.exists(first_file) and os.path.getsize(first_file) > 0):
-            if time.time() - wait_start > 90:
+            if time.time() - file_wait_start > 90:
                 logging.getLogger("HWR").error(f"SimpleDozor: Timeout waiting for {first_file}")
                 self.set_processing_status("Failed")
                 self.started = False
@@ -328,8 +340,8 @@ class SimpleDozor(AbstractOnlineProcessing):
                 if hasattr(self, "done_event") and self.done_event is not None:
                     self.done_event.set()
                 return
-            gevent.sleep(0.5)
-        gevent.sleep(0.5)
+            gevent.sleep(0.2)
+        gevent.sleep(0.05)
         # 4. 启动进程
         process = None
         try:
@@ -396,21 +408,23 @@ class SimpleDozor(AbstractOnlineProcessing):
             return self.results_clean
         return {}
 
-    def _get_rgb_from_score(self, score):
+    def _get_rgb_from_score(self, score, max_score=None):
         """
         将分数转换为 RGB 颜色 [R, G, B]
-        0   -> 蓝色 (0, 0, 255)
-        中  -> 绿色 (0, 255, 0)
-        高  -> 红色 (255, 0, 0)
+        动态归一化：0 -> 蓝色，中 -> 绿色，接近本次扫描最高分 -> 红色
         """
         if score <= 0:
-            return [0, 0, 255]  # 0分或负分显示蓝色
+            return [0, 0, 255]
 
-        # 设定一个合理的最大值阈值，例如 50 (根据实际晶体质量调整)
-        max_score = 50.0
-        normalized = min(max(score, 0), max_score) / max_score
+        if max_score is None or max_score <= 0:
+            scores = self.results_raw.get("score", {}).values()
+            max_score = max(scores) if scores else 50.0
 
-        # 简易热力图配色：蓝 -> 绿 -> 红
+        # 防止全图只有 1~2 分的极弱背景噪点时被拉伸成纯红，设最低上限 10.0
+        max_score = max(float(max_score), 10.0)
+        normalized = min(max(score, 0.0), max_score) / max_score
+
+        # 蓝 -> 绿 -> 红
         if normalized < 0.5:
             r = 0
             g = int(255 * (normalized * 2))
@@ -485,7 +499,7 @@ class SimpleDozor(AbstractOnlineProcessing):
     def _calc_screen_coords(self, relative_index):
         """
         计算屏幕坐标 (用于点击移动和 X-ray Centring 自动对中)
-        已包含物理轨迹 -> 前端网格的 180° 旋转对齐
+        已包含 180° 旋转对齐，并优先使用缓存的标定参数提速
         """
         try:
             diff = HWR.beamline.diffractometer
@@ -497,10 +511,16 @@ class SimpleDozor(AbstractOnlineProcessing):
             if not mesh_range or not diff:
                 return 0.0, 0.0
 
-            px_per_mm_y, px_per_mm_z = diff.getCalibrationData(
-                diff.zoomMotor.get_value()
-            )
-            beam_x, beam_y = beam.get_beam_position_on_screen()
+            # 优先读缓存，不再每帧远程请求 MD2 Exporter
+            cached = getattr(self, "_cached_screen_calib", None)
+            if cached is not None:
+                px_per_mm_y, px_per_mm_z, beam_x, beam_y = cached
+            else:
+                px_per_mm_y, px_per_mm_z = diff.getCalibrationData(
+                    diff.zoomMotor.get_value()
+                )
+                beam_x, beam_y = beam.get_beam_position_on_screen()
+                self._cached_screen_calib = (px_per_mm_y, px_per_mm_z, beam_x, beam_y)
 
             num_cols, num_rows = self._get_grid_dimensions()
             row, col, _ = self._map_frame_to_ui(relative_index)
@@ -530,35 +550,59 @@ class SimpleDozor(AbstractOnlineProcessing):
         """
         【前端适配版】构造 DrawGridPlugin.js 数据格式
         { 'heatmap': { 1: [Score, [R,G,B]], ... } }
+        支持 180° 旋转对齐与动态色阶归一化
         """
-        if "results_clean" not in self.__dict__ or self.results_clean is None:
+        if not isinstance(getattr(self, "results_clean", None), dict):
             self.results_clean = {}
-        if "results_aligned" not in self.__dict__ or self.results_aligned is None:
+        if not isinstance(getattr(self, "results_aligned", None), dict):
             self.results_aligned = {}
 
-        self.results_clean.setdefault("heatmap", {})
+        heatmap = self.results_clean.setdefault("heatmap", {})
+        if not heatmap:
+            # 新一轮扫描开始时自动重置色阶上限
+            self._last_max_score = 10.0
 
-        for i in range(start_index, end_index + 1):
-            raw_score = self.results_raw.get("score", {}).get(i, 0.0)
+        scores_dict = (
+            self.results_raw.get("score", {})
+            if isinstance(self.results_raw, dict)
+            else {}
+        )
+        current_max = max(scores_dict.values()) if scores_dict else 0.0
+        effective_max = max(float(current_max), 10.0)
+
+        # 当有效色阶上限抬高时，重算之前已出结果格子的颜色，保证整张热力图比例一致
+        if effective_max > getattr(self, "_last_max_score", 10.0):
+            self._last_max_score = effective_max
+            indices = sorted(
+                set(scores_dict.keys()) | set(range(start_index, end_index + 1))
+            )
+        else:
+            indices = range(start_index, end_index + 1)
+
+        score_aligned = self.results_aligned.setdefault("score", {})
+        x_aligned = self.results_aligned.setdefault("x", {})
+        y_aligned = self.results_aligned.setdefault("y", {})
+
+        for i in indices:
+            raw_score = float(scores_dict.get(i, 0.0))
             display_score = raw_score
-            rgb_color = self._get_rgb_from_score(display_score)
+            rgb_color = self._get_rgb_from_score(
+                display_score, max_score=effective_max
+            )
             real_x, real_y = self._calc_screen_coords(i)
 
             # 180° 旋转映射后的 Web Key (1-based index)
             _, _, web_key = self._map_frame_to_ui(i)
             data_packet = [display_score, rgb_color]
 
-            # 填入 results_clean (前端看这个)
-            self.results_clean["heatmap"][web_key] = data_packet
-
-            # 填入 results_aligned (兼容性)
-            self.results_aligned.setdefault("score", {})[i] = display_score
-            self.results_aligned.setdefault("x", {})[i] = real_x
-            self.results_aligned.setdefault("y", {})[i] = real_y
+            heatmap[web_key] = data_packet
+            score_aligned[i] = display_score
+            x_aligned[i] = real_x
+            y_aligned[i] = real_y
 
             if i == start_index:
                 logging.getLogger("HWR").info(
-                    f"WebPacket[frame={i+1} -> cell={web_key}]: {data_packet}"
+                    f"WebPacket[frame={i+1} -> cell={web_key}]: {data_packet} (max={effective_max:.1f})"
                 )
     def _push_grid_result(self):
         """将热力图结果写入真实的 Grid 对象并触发 newGridResult 推送到前端"""
@@ -635,6 +679,12 @@ class SimpleDozor(AbstractOnlineProcessing):
                     )
                 except Exception:
                     px_per_mm_y, px_per_mm_z = 500.0, 500.0
+                
+                try:
+                    beam_x, beam_y = HWR.beamline.beam.get_beam_position_on_screen()
+                except Exception:
+                    beam_x, beam_y = 0.0, 0.0
+                self._cached_screen_calib = (px_per_mm_y, px_per_mm_z, beam_x, beam_y)
 
                 start_payload = {
                     "id": run_number,
@@ -657,7 +707,7 @@ class SimpleDozor(AbstractOnlineProcessing):
                 )
                 self.emit("newProcessingRun", start_payload)
                 self.emit("processingStarted", start_payload)
-                gevent.sleep(0.5)
+                gevent.sleep(0.05)
 
             except Exception as e:
                 logging.getLogger("HWR").error(f"SimpleDozor: Payload error: {e}")

@@ -888,11 +888,11 @@ class LNLSPilatusDet(AbstractDetector):
             mesh_num_lines,
     ):
         if mesh:
-            trigger_mode = "1"  # EXTERNAL_GATE：与 MD2 门控脉冲同步，换行 U-turn 期间暂停曝光
+            trigger_mode = "3"  # Mult. Trigger：每帧响应一个 MD2 硬件脉冲，U-turn 期间自动等待
         elif osc_range < 1e-4:
-            trigger_mode = "0"  # INTERNAL_TRIGGER
+            trigger_mode = "0"  # Internal
         else:
-            trigger_mode = "2"  # EXTERNAL_TRIGGER
+            trigger_mode = "2"  # Ext. Trigger
 
         diffractometer_positions = HWR.beamline.diffractometer.get_positions()
         logging.getLogger("HWR").info("=========Get Diffractomenter Position End")

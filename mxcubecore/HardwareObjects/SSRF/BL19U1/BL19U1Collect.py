@@ -76,6 +76,7 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         self.detector_cover_hwobj = None
         self.detector_cover_open = None
         self.images_per_file = None
+        self._mesh_files_ready = True
 
     def init(self):
         """
@@ -233,6 +234,8 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         log.info("Collection: Preparing to collect")
         # todo, add more exceptions and abort
         try:
+            self._mesh_files_ready = (
+                self.current_dc_parameters.get("experiment_type") != "Mesh")
             self.emit("collectReady", (False,))
             self.emit("collectStarted", (owner, 1))
 
@@ -341,6 +344,7 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
 
 
         except Exception as ex:
+            self._mesh_files_ready = True
             logging.getLogger("HWR").error("[COLLECT] Data collection failed: %s", ex)
             #if HWR.beamline.detector.last_frame_saved >0: # TODO add data transfer here
             #    self.transfer_data()
@@ -833,6 +837,7 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                 # HWR.beamline.detector.disarm()
                 # Check that detector state is idle when correctly disarmed
                 HWR.beamline.detector.wait_ready()
+                self._mesh_files_ready = True
                 num_images = oscillation_parameters["number_of_images"] * oscillation_parameters["number_of_lines"]
 
                 # wait that last image is really flushed
@@ -861,6 +866,7 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                 #         "[COLLECT] Detector images saved: %s/%s" % (num_images, num_images)
                 # )
                 HWR.beamline.detector.stop_acquisition()
+                self._mesh_files_ready = True
 
                 self.close_detector_cover()
                 self.emit(
@@ -1113,6 +1119,10 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
             self.current_dc_parameters["oscillation_sequence"][0]["number_of_lines"] = real_num_lines
 
         
+        self._mesh_files_ready = True
+        # 扫描结束立刻异步切回亮场（Centring 相位），不等 Dozor 算完再开背光
+        HWR.beamline.diffractometer.set_phase("Centring", wait=False)
+
         self.emit("collectOscillationFinished", (self.owner, True, success_msg, self.current_dc_parameters.get("collection_id"), self.osc_id, self.current_dc_parameters))
         self.emit("collectEnded", self.owner, True, success_msg)
         self.emit("collectReady", (True,))
@@ -1126,9 +1136,7 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         self.ready_event.set()
         self.update_data_collection_in_lims()
 
-        HWR.beamline.diffractometer.set_phase("Centring", wait=False)
         HWR.beamline.diffractometer.wait_ready()
-
         # ==========================================================
         # 🌟 步骤 1：先处理缩略图（利用它自带的 wait_for_file 锁死等待硬盘同步）
         # ==========================================================
