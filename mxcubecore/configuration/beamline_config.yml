@@ -67,7 +67,7 @@ _objects:
 
     # Procedures:
     - beamline_actions: bl19u/beamline_actions.xml
-    - workflow: ednaparams.xml
+    - workflow: bl19u/workflow.xml
     #- collect: mxcollect.xml #mockup use
     - collect: bl19u/mxcollect.xml
 #    -tset: test.xml # mockup use
