@@ -452,55 +452,6 @@ class MD2(Microdiff.Microdiff):
         (x, y) = (1.0 / self.x_calib.get_value(), 1.0 / self.y_calib.get_value())
         # print("pixelsPerMmY: %d pixelsPerMmZ: %d" % (x, y))
         return (x, y)
-
-    def motor_positions_to_screen(self, centred_positions_dict):
-        """
-        将保存的电机位置字典逆映射回屏幕像素坐标 (x, y)
-        与 get_centred_point_from_coord 互为精确逆变换
-        """
-        self.pixelsPerMmY, self.pixelsPerMmZ = self.getCalibrationData(
-            self.zoomMotor.get_value()
-        )
-        if None in (self.pixelsPerMmY, self.pixelsPerMmZ):
-            return 0, 0
-
-        beam_pos_x, beam_pos_y = HWR.beamline.beam.get_beam_position_on_screen()
-
-        curr_phi_rad = math.radians(self.centringPhi.get_value())
-        curr_phiy = self.centringPhiy.get_value()
-        curr_phiz = self.centringPhiz.get_value()
-        curr_sampx = self.centringSamplex.get_value()
-        curr_sampy = self.centringSampley.get_value()
-
-        target_phiy = centred_positions_dict.get("phiy")
-        target_phiz = centred_positions_dict.get("phiz")
-        target_sampx = centred_positions_dict.get("sampx")
-        target_sampy = centred_positions_dict.get("sampy")
-
-        if target_phiy is None:
-            target_phiy = curr_phiy
-        if target_phiz is None:
-            target_phiz = curr_phiz
-        if target_sampx is None:
-            target_sampx = curr_sampx
-        if target_sampy is None:
-            target_sampy = curr_sampy
-
-        dir_y = self.centringPhiy.direction or 1
-        dir_z = self.centringPhiz.direction or 1
-
-        # 水平偏差（沿 phiy）
-        dx = (target_phiy - curr_phiy) / dir_y
-
-        # 垂直偏差：sampx/sampy 在当前 phi 下的投影 + phiz 偏差
-        dsampx = target_sampx - curr_sampx
-        dsampy = target_sampy - curr_sampy
-        dy_sample = dsampx * math.sin(curr_phi_rad) + dsampy * math.cos(curr_phi_rad)
-        dy_phiz = (target_phiz - curr_phiz) / dir_z
-        dy = dy_sample + dy_phiz
-
-        x = beam_pos_x + (dx * self.pixelsPerMmY)
-        y = beam_pos_y + (dy * self.pixelsPerMmZ)
     
     def motor_positions_to_screen(self, centred_positions_dict):
         """

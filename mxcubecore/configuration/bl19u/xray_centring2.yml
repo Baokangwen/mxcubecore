@@ -1,0 +1,12 @@
+_initialise_class:
+  class: mxcubecore.HardwareObjects.SSRF.BL19U1.BL19U1XrayCentring.BL19U1XrayCentring
+
+# 默认参数（可按线站光斑和 Loop 尺寸随时调整）
+use_optical_centring: true   # 是否在扫描前调用 MD2 自动光学定心
+use_lucid3: true             # 是否用 lucid3 识别 Loop 中心来定位 2D 网格
+default_cell_width: 50.0     # 单格宽度 (um)
+default_cell_height: 50.0    # 单格高度 (um)
+default_2d_cols: 5           # 自动 2D 网格列数
+default_2d_rows: 5           # 自动 2D 网格行数
+default_1d_rows: 5           # 90° 1D 竖直线扫行数
+exposure_time: 0.1           # 单帧曝光时间 (s)

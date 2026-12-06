@@ -1,0 +1,347 @@
+import logging
+import gevent
+import cv2
+import lucid3
+from mxcubecore import HardwareRepository as HWR
+from mxcubecore.BaseHardwareObjects import HardwareObject
+from mxcubecore.HardwareObjects.SampleView import Grid
+from mxcubecore.model import queue_model_objects as qmo
+
+
+class BL19U1XrayCentring(HardwareObject):
+    def __init__(self, name):
+        super().__init__(name)
+        self.queue_entry = None
+        self.log = logging.getLogger("HWR")
+        self.user_log = logging.getLogger("user_level_log")
+
+    def init(self):
+        super().init()
+        self.use_optical_centring = bool(self.get_property("use_optical_centring", True))
+        self.use_lucid3 = bool(self.get_property("use_lucid3", True))
+        self.default_cell_width = float(self.get_property("default_cell_width", 50.0))
+        self.default_cell_height = float(self.get_property("default_cell_height", 50.0))
+        self.default_2d_cols = int(self.get_property("default_2d_cols", 5))
+        self.default_2d_rows = int(self.get_property("default_2d_rows", 5))
+        self.default_1d_rows = int(self.get_property("default_1d_rows", 5))
+        self.exposure_time = float(self.get_property("exposure_time", 0.1))
+
+    # ==================== 队列生命周期接口 ====================
+
+    def pre_execute(self, queue_entry):
+        self.queue_entry = queue_entry
+        self.user_log.info("[XrayCentring] pre_execute")
+
+    def execute(self):
+        return self.run()
+
+    def post_execute(self):
+        self.user_log.info("[XrayCentring] post_execute")
+
+    # ==================== 核心无人化入口 ====================
+
+    def run(self, grid_2d=None, run_optical=None):
+        """
+        完整 3D X-ray 定心流程：
+        0. MD2 光学粗定心（可选）
+        1. 自动创建 2D 网格（结合 lucid3 识别 Loop 中心）并执行 0° 2D Mesh 扫描
+        2. 移动到 2D 最高分点
+        3. Phi 旋转 +90°
+        4. 创建 1D 竖直网格并执行 90° 1D Line 扫描
+        5. 移动到最终 3D 中心、保存定心点并返回电机位置字典
+        """
+        diff = HWR.beamline.diffractometer
+        do_optical = self.use_optical_centring if run_optical is None else run_optical
+
+        # --- Step 0: MD2 光学粗定心 ---
+        if do_optical and grid_2d is None:
+            self.user_log.info("[XrayCentring] 0/5 启动 MD2 自动光学定心...")
+            diff.start_auto_sample_centring()
+            diff.wait_ready()
+            gevent.sleep(0.5)
+
+        # --- Step 1: 准备 2D 网格并执行 0° 2D Mesh 扫描 ---
+        if grid_2d is None:
+            center_x, center_y = self._detect_loop_center()
+            self.user_log.info(
+                f"[XrayCentring] 1/5 自动创建 2D 网格 (中心像素: {center_x:.1f}, {center_y:.1f})..."
+            )
+            grid_2d = self._create_grid(
+                center_x=center_x,
+                center_y=center_y,
+                num_cols=self.default_2d_cols,
+                num_rows=self.default_2d_rows,
+                cell_w=self.default_cell_width,
+                cell_h=self.default_cell_height,
+                label="XrayCentring_2D",
+            )
+        else:
+            self.user_log.info("[XrayCentring] 1/5 使用已有 2D 网格启动 0° Mesh 扫描...")
+
+        self._trigger_mesh_scan(grid_2d, increment_run=False, tag="XrayCentring_2D")
+        self._wait_online_processing(timeout=120)
+
+        best_2d, score_2d = self._find_best_cell(grid_2d)
+        if best_2d is None or score_2d <= 0:
+            self.user_log.warning("[XrayCentring] 2D 扫描未检测到有效衍射信号 (score=0)。")
+            return None
+
+        # --- Step 2: 移动到 2D 最高分点 ---
+        cx_2d, cy_2d = self._cell_index_to_screen_coord(grid_2d, best_2d)
+        pos_2d = diff.get_centred_point_from_coord(cx_2d, cy_2d, return_by_names=True)
+        self.user_log.info(
+            f"[XrayCentring] 2/5 锁定 2D 最佳点 Cell={best_2d} (Score={score_2d:.1f})，移动到位..."
+        )
+        diff.move_sync_motors(pos_2d, wait=True)
+
+        # --- Step 3: Phi 旋转 +90° ---
+        curr_phi = diff.phiMotor.get_value()
+        target_phi = curr_phi + 90.0
+        self.user_log.info(
+            f"[XrayCentring] 3/5 旋转 phi: {curr_phi:.2f}° -> {target_phi:.2f}°"
+        )
+        diff.phiMotor.set_value(target_phi)
+        diff.wait_ready()
+
+        # --- Step 4: 创建 1D 竖直网格并执行 90° 线扫描 ---
+        gd_2d = grid_2d.as_dict()
+        cell_w = float(gd_2d.get("cell_width", self.default_cell_width) or self.default_cell_width)
+        cell_h = float(gd_2d.get("cell_height", self.default_cell_height) or self.default_cell_height)
+        num_rows_1d = int(gd_2d.get("num_rows", self.default_1d_rows) or self.default_1d_rows)
+
+        beam_x, beam_y = HWR.beamline.beam.get_beam_position_on_screen()
+        self.user_log.info(
+            f"[XrayCentring] 4/5 创建 1D 竖直网格 (1x{num_rows_1d}) 并启动线扫描..."
+        )
+        grid_1d = self._create_grid(
+            center_x=beam_x,
+            center_y=beam_y,
+            num_cols=1,
+            num_rows=num_rows_1d,
+            cell_w=cell_w,
+            cell_h=cell_h,
+            label="XrayCentring_1D",
+        )
+        self._trigger_mesh_scan(grid_1d, increment_run=True, tag="XrayCentring_1D")
+        self._wait_online_processing(timeout=60)
+
+        best_1d, score_1d = self._find_best_cell(grid_1d)
+        if best_1d is None or score_1d <= 0:
+            self.user_log.warning(
+                "[XrayCentring] 1D 线扫未检测到有效衍射，保留 2D 中心位置。"
+            )
+            return pos_2d
+
+        # --- Step 5: 移动到最终 3D 中心并保存 ---
+        cx_1d, cy_1d = self._cell_index_to_screen_coord(grid_1d, best_1d)
+        pos_3d = diff.get_centred_point_from_coord(cx_1d, cy_1d, return_by_names=True)
+        self.user_log.info(
+            f"[XrayCentring] 5/5 锁定 1D 最佳点 Cell={best_1d} (Score={score_1d:.1f})，移动到最终 3D 中心..."
+        )
+        diff.move_sync_motors(pos_3d, wait=True)
+
+        if hasattr(HWR.beamline.sample_view, "add_shape_from_mpos"):
+            HWR.beamline.sample_view.add_shape_from_mpos([pos_3d], (cx_1d, cy_1d), "P")
+
+        self.user_log.info(f"[XrayCentring] 三维 X-ray 定心完成！最终位置: {pos_3d}")
+        return pos_3d
+
+    # ==================== lucid3 与网格辅助方法 ====================
+
+    def _grab_camera_image(self):
+        """复用 BL19U1Collect 验证过的 _camera.takeSnapshot 接口获取 OpenCV 图像"""
+        tmp_path = "/tmp/xray_centring_lucid3.jpg"
+        cam = getattr(HWR.beamline.sample_view, "_camera", None) or getattr(
+            HWR.beamline.sample_view, "camera", None
+        )
+        if cam is not None and hasattr(cam, "takeSnapshot"):
+            cam.takeSnapshot(tmp_path)
+            gevent.sleep(0.2)
+            img = cv2.imread(tmp_path, cv2.IMREAD_COLOR)
+            if img is not None:
+                return img
+
+        # 兜底读取 oav-camera.xml 配置的缓存图
+        aux_path = getattr(cam, "image_aux", "/tmp/md2imageaux.jpg")
+        return cv2.imread(aux_path, cv2.IMREAD_COLOR)
+
+    def _detect_loop_center(self):
+        """用 lucid3 识别 Loop 中心像素坐标；失败时自动回退到光束中心"""
+        beam_x, beam_y = HWR.beamline.beam.get_beam_position_on_screen()
+        if not self.use_lucid3:
+            return beam_x, beam_y
+
+        try:
+            img = self._grab_camera_image()
+            if img is None:
+                self.log.warning("[XrayCentring] 无法获取相机图像，回退到光束中心。")
+                return beam_x, beam_y
+
+            info, x, y = lucid3.find_loop(img)
+            if x is not None and y is not None and x > 0 and y > 0:
+                self.log.info(f"[XrayCentring] lucid3 识别成功 ({info}): ({x:.1f}, {y:.1f})")
+                return float(x), float(y)
+            self.log.warning(f"[XrayCentring] lucid3 未识别到 Loop ({info})，回退到光束中心。")
+        except Exception as ex:
+            self.log.warning(f"[XrayCentring] lucid3 识别异常，回退到光束中心: {ex}")
+
+        return beam_x, beam_y
+
+    def _create_grid(self, center_x, center_y, num_cols, num_rows, cell_w, cell_h, label):
+        """在 sample_view 中按中心像素坐标创建 Grid 并选中"""
+        diff = HWR.beamline.diffractometer
+        sv = HWR.beamline.sample_view
+
+        px_per_mm_x, px_per_mm_y = diff.get_pixels_per_mm()
+        w_px = (num_cols * cell_w / 1000.0) * px_per_mm_x
+        h_px = (num_rows * cell_h / 1000.0) * px_per_mm_y
+
+        left = center_x - w_px / 2.0
+        top = center_y - h_px / 2.0
+
+        grid_dict = {
+            "screen_coord": [left, top],
+            "num_cols": num_cols,
+            "num_rows": num_rows,
+            "cell_width": cell_w,
+            "cell_height": cell_h,
+            "cell_h_space": 0,
+            "cell_v_space": 0,
+            "motors": diff.get_positions(),
+            "label": label,
+        }
+
+        grid = Grid()
+        grid.update_from_dict(grid_dict)
+        sv.add_shape(grid)
+        if hasattr(sv, "select_shape") and getattr(grid, "id", None):
+            sv.select_shape(grid.id)
+        return grid
+
+    # ==================== 扫描与打分辅助方法 ====================
+
+    def _trigger_mesh_scan(self, grid, increment_run=False, tag="XrayCentring_Mesh"):
+        """刷新 BL19U1Collect 网格参数并触发采集"""
+        collect_hwobj = HWR.beamline.collect
+        diff = HWR.beamline.diffractometer
+        sv = HWR.beamline.sample_view
+        gd = grid.as_dict() if hasattr(grid, "as_dict") else {}
+
+        num_cols = int(gd.get("num_cols", 1) or 1)
+        num_rows = int(gd.get("num_rows", 1) or 1)
+        cell_w = float(gd.get("cell_width", self.default_cell_width) or self.default_cell_width)
+        cell_h = float(gd.get("cell_height", self.default_cell_height) or self.default_cell_height)
+        horiz_range = num_cols * cell_w
+        vert_range = num_rows * cell_h
+        total_images = num_cols * num_rows
+
+        motors = gd.get("motors") or diff.get_positions()
+
+        # 选中当前网格，确保 BL19U1Collect._get_mesh_shape() 读取到正确对象
+        if hasattr(sv, "select_shape") and getattr(grid, "id", None):
+            sv.select_shape(grid.id)
+
+        # 必须先刷新 BL19U1Collect 内部的 mesh_* 实例属性，且 mesh_center 需为 CentredPosition 对象
+        mesh_center_obj = qmo.CentredPosition(motors)
+        collect_hwobj.set_mesh_scan_parameters(
+            num_cols,
+            total_images,
+            mesh_center_obj,
+            {"horizontal_range": horiz_range, "vertical_range": vert_range},
+        )
+
+        mesh_params = dict(collect_hwobj.current_dc_parameters or {})
+        for key in (
+            "wavelength",
+            "collection_id",
+            "group_id",
+            "dozorAllFile",
+            "actualCenteringPosition",
+            "xtalSnapshotFullPath1",
+            "flux",
+            "flux_end",
+            "status",
+        ):
+            mesh_params.pop(key, None)
+
+        res = mesh_params.get("resolution")
+        if isinstance(res, (int, float)):
+            mesh_params["resolution"] = {"upper": round(float(res), 2)}
+
+        fileinfo = dict(mesh_params.get("fileinfo") or {})
+        run_num = int(fileinfo.get("run_number", 1) or 1)
+        if increment_run:
+            run_num += 1
+        prefix = fileinfo.get("prefix", "xray_centring")
+        fileinfo["run_number"] = run_num
+        fileinfo["template"] = f"{prefix}_{run_num}_%004d.cbf"
+        fileinfo.pop("filename", None)
+        mesh_params["fileinfo"] = fileinfo
+
+        start_phi = float(motors.get("phi", 0.0) or 0.0)
+        mesh_params["experiment_type"] = "Mesh"
+        mesh_params["processing_online"] = "Mesh"
+        mesh_params["motors"] = motors
+        mesh_params["mesh_range"] = {
+            "horizontal_range": horiz_range,
+            "vertical_range": vert_range,
+        }
+        mesh_params["oscillation_sequence"] = [
+            {
+                "exposure_time": self.exposure_time,
+                "kappaStart": 0,
+                "phiStart": 0,
+                "start": start_phi,
+                "range": 1.0,
+                "number_of_images": total_images,
+                "start_image_number": 1,
+                "overlap": 0,
+                "number_of_passes": 1,
+                "number_of_lines": num_rows,
+                "mesh_range": (horiz_range, vert_range),
+                "num_triggers": 0,
+                "num_images_per_trigger": 0,
+            }
+        ]
+
+        collect_hwobj.current_dc_parameters = mesh_params
+        collect_hwobj.do_collect(tag)
+
+    def _wait_online_processing(self, timeout=120):
+        online_proc = HWR.beamline.online_processing
+        if getattr(online_proc, "started", False) and hasattr(
+            online_proc, "processing_done_event"
+        ):
+            online_proc.processing_done_event.wait(timeout=timeout)
+        gevent.sleep(1.0)
+
+    def _find_best_cell(self, grid):
+        result = getattr(grid, "result", None) or {}
+        heatmap = result.get("heatmap", result) if isinstance(result, dict) else {}
+        best_cell, best_score = None, 0.0
+        for cell_key, val in heatmap.items():
+            try:
+                score = float(val[0]) if isinstance(val, (list, tuple)) else float(val)
+                if score > best_score:
+                    best_score = score
+                    best_cell = int(cell_key)
+            except Exception:
+                continue
+        return best_cell, best_score
+
+    def _cell_index_to_screen_coord(self, grid, cell_idx):
+        gd = grid.as_dict()
+        num_cols = int(gd.get("num_cols", 1))
+        cell_w = float(gd.get("cell_width", 0)) + float(gd.get("cell_h_space", 0))
+        cell_h = float(gd.get("cell_height", 0)) + float(gd.get("cell_v_space", 0))
+        left, top = gd.get("screen_coord", [0, 0])[:2]
+
+        idx0 = cell_idx - 1
+        row = idx0 // num_cols
+        col_in_row = idx0 % num_cols
+        col = (num_cols - 1 - col_in_row) if (row % 2 == 1) else col_in_row
+
+        px_per_mm_x, px_per_mm_y = HWR.beamline.diffractometer.get_pixels_per_mm()
+        cx = left + (col + 0.5) * (cell_w / 1000.0) * px_per_mm_x
+        cy = top + (row + 0.5) * (cell_h / 1000.0) * px_per_mm_y
+        return cx, cy

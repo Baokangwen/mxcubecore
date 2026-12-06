@@ -188,47 +188,24 @@ class BL19U1Workflow(HardwareObject):
             if grid is None:
                 raise RuntimeError("未找到可用的网格，请先画网格并保存。")
 
-            # ========== 改动处：新增自动触发 Mesh 扫描 ==========
-            self.user_log.info("[MeshAndCollect] 1/3 启动 Mesh 网格扫描...")
-            self._trigger_mesh_scan(grid)
-
-            # 兜底等待 SimpleDozor 结束（若 do_collect 内已跑完则会直接跳过）
-            online_proc = HWR.beamline.online_processing
-            if getattr(online_proc, "started", False) and hasattr(
-                online_proc, "processing_done_event"
-            ):
-                self.user_log.info("[MeshAndCollect] 等待 SimpleDozor 打分完成...")
-                online_proc.processing_done_event.wait(timeout=120)
-
-            gevent.sleep(1.0)
-            # ====================================================
-
-            self.user_log.info("[MeshAndCollect] 2/3 提取 SimpleDozor 最高分格子...")
-            best_cell, best_score = self._find_best_cell(grid)
-            if best_cell is None or best_score <= 0:
+            # 1. 调用 3D X-ray 定心（0° 2D Mesh -> +90° 1D 线扫 -> 移到三维旋转轴中心）
+            self.user_log.info("[MeshAndCollect] 1/2 执行 3D X-ray 定心（0° 2D + 90° 1D）...")
+            motor_pos = HWR.beamline.xray_centring.run(grid_2d=grid, run_optical=False)
+            if not motor_pos:
                 self.user_log.warning(
-                    "[MeshAndCollect] 未检测到有效衍射信号 (max score = 0)，流程结束。"
+                    "[MeshAndCollect] 未检测到有效衍射信号，取消后续 OSC 收集。"
                 )
                 return
 
-            cx, cy = self._cell_index_to_screen_coord(grid, best_cell)
-            motor_pos = HWR.beamline.diffractometer.get_centred_point_from_coord(
-                cx, cy, return_by_names=True
-            )
             self.user_log.info(
-                f"[MeshAndCollect] 3/3 锁定最高分格 Cell={best_cell} (Score={best_score:.1f})，"
-                f"移动到位并开始收集: {motor_pos}"
+                f"[MeshAndCollect] 2/2 三维定心完成，开始 OSC 数据收集: {motor_pos}"
             )
 
-            # 移动到最佳晶体位置
-            HWR.beamline.diffractometer.move_sync_motors(motor_pos, wait=True)
-
-            # 构造干净的 OSC 采集参数（剔除上次 Mesh 残留字段）
+            # 2. 构造干净的 OSC 采集参数（以下与你原代码完全一致）
             collect_hwobj = HWR.beamline.collect
             old_params = collect_hwobj.current_dc_parameters or {}
             dc_params = dict(old_params)
 
-            # 1. 清理残留键，避免走 set_wavelength 或覆盖旧 LIMS 记录
             for key in (
                 "wavelength",
                 "collection_id",
@@ -242,12 +219,11 @@ class BL19U1Workflow(HardwareObject):
             ):
                 dc_params.pop(key, None)
 
-            # 2. 修正 resolution 格式
             res = dc_params.get("resolution")
             if isinstance(res, (int, float)):
                 dc_params["resolution"] = {"upper": round(float(res), 2)}
 
-            # 3. 递增 run_number 防止覆盖 Mesh 原始文件
+            # xray_centring 内部已做过 run_number 递增，这里继续 +1 不会覆盖 1D 线扫文件
             fileinfo = dict(dc_params.get("fileinfo") or {})
             new_run = int(fileinfo.get("run_number", 1)) + 1
             prefix = fileinfo.get("prefix", "mesh_osc")
@@ -256,7 +232,6 @@ class BL19U1Workflow(HardwareObject):
             fileinfo.pop("filename", None)
             dc_params["fileinfo"] = fileinfo
 
-            # 4. 设置为常规 OSC 采集
             dc_params["experiment_type"] = "OSC"
             dc_params["processing_online"] = None
             dc_params["motors"] = motor_pos
@@ -288,7 +263,9 @@ class BL19U1Workflow(HardwareObject):
     def _run_xray_centring(self, list_arguments):
         try:
             self.user_log.info("[XrayCentring] 启动 X-ray Centring...")
-            # 后续这里直接调用 HWR.beamline.xray_centring 或自定义 0°/90° 扫描对中流程
+            # 如果前端已手动选中网格则直接用，否则自动光学定心 + lucid3 建网格
+            grid = self._get_target_grid()
+            HWR.beamline.xray_centring.run(grid_2d=grid)
         except Exception as ex:
             self.log.error(f"[XrayCentring] 执行失败: {ex}", exc_info=True)
             self.user_log.error(f"[XrayCentring] 执行失败: {ex}")
