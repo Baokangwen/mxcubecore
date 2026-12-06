@@ -109,19 +109,99 @@ class BL19U1Workflow(HardwareObject):
         cy = top + (row + 0.5) * (cell_h / 1000.0) * px_per_mm_y
         return cx, cy
 
+    def _trigger_mesh_scan(self, grid):
+        """第 1 步：用当前网格参数触发一次 Mesh 扫描"""
+        collect_hwobj = HWR.beamline.collect
+        gd = grid.as_dict() if hasattr(grid, "as_dict") else {}
+
+        num_cols = int(gd.get("num_cols", 1) or 1)
+        num_rows = int(gd.get("num_rows", 1) or 1)
+        cell_w = float(gd.get("cell_width", 50.0) or 50.0)
+        cell_h = float(gd.get("cell_height", 50.0) or 50.0)
+        horiz_range = num_cols * cell_w
+        vert_range = num_rows * cell_h
+        total_images = num_cols * num_rows
+
+        diff = HWR.beamline.diffractometer
+        motors = gd.get("motors") or {}
+        if not motors and hasattr(diff, "get_positions"):
+            motors = diff.get_positions()
+
+        mesh_params = dict(collect_hwobj.current_dc_parameters or {})
+        for key in (
+            "wavelength",
+            "collection_id",
+            "group_id",
+            "dozorAllFile",
+            "actualCenteringPosition",
+            "xtalSnapshotFullPath1",
+            "flux",
+            "flux_end",
+            "status",
+        ):
+            mesh_params.pop(key, None)
+
+        res = mesh_params.get("resolution")
+        if isinstance(res, (int, float)):
+            mesh_params["resolution"] = {"upper": round(float(res), 2)}
+
+        fileinfo = dict(mesh_params.get("fileinfo") or {})
+        run_num = int(fileinfo.get("run_number", 1) or 1)
+        prefix = fileinfo.get("prefix", "mesh_scan")
+        fileinfo["run_number"] = run_num
+        fileinfo["template"] = f"{prefix}_{run_num}_%004d.cbf"
+        fileinfo.pop("filename", None)
+        mesh_params["fileinfo"] = fileinfo
+
+        start_phi = float(motors.get("phi", 0.0) or 0.0)
+        mesh_params["experiment_type"] = "Mesh"
+        mesh_params["processing_online"] = "Mesh"
+        mesh_params["motors"] = motors
+        mesh_params["mesh_range"] = {
+            "horizontal_range": horiz_range,
+            "vertical_range": vert_range,
+        }
+        mesh_params["oscillation_sequence"] = [
+            {
+                "exposure_time": 0.1,
+                "kappaStart": 0,
+                "phiStart": 0,
+                "start": start_phi,
+                "range": 1.0,
+                "number_of_images": total_images,
+                "start_image_number": 1,
+                "overlap": 0,
+                "number_of_passes": 1,
+                "number_of_lines": num_rows,
+                "mesh_range": (horiz_range, vert_range),
+                "num_triggers": 0,
+                "num_images_per_trigger": 0,
+            }
+        ]
+
+        collect_hwobj.current_dc_parameters = mesh_params
+        collect_hwobj.do_collect("MeshAndCollect_Mesh")
+
     def _run_mesh_and_collect(self, list_arguments):
         try:
             grid = self._get_target_grid()
             if grid is None:
                 raise RuntimeError("未找到可用的网格，请先画网格并保存。")
 
-            self.user_log.info("[MeshAndCollect] 1/3 检查网格与打分状态...")
+            # ========== 改动处：新增自动触发 Mesh 扫描 ==========
+            self.user_log.info("[MeshAndCollect] 1/3 启动 Mesh 网格扫描...")
+            self._trigger_mesh_scan(grid)
+
+            # 兜底等待 SimpleDozor 结束（若 do_collect 内已跑完则会直接跳过）
             online_proc = HWR.beamline.online_processing
             if getattr(online_proc, "started", False) and hasattr(
                 online_proc, "processing_done_event"
             ):
                 self.user_log.info("[MeshAndCollect] 等待 SimpleDozor 打分完成...")
                 online_proc.processing_done_event.wait(timeout=120)
+
+            gevent.sleep(1.0)
+            # ====================================================
 
             self.user_log.info("[MeshAndCollect] 2/3 提取 SimpleDozor 最高分格子...")
             best_cell, best_score = self._find_best_cell(grid)
