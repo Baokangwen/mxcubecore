@@ -16,7 +16,7 @@ def if_running_sc(func):
     """
     装饰器函数，用于取样上样时，进行判断，如果机械手在运行，则不操作直接返回
     """
-    def wrapper(self, sample, wait=False):
+    def wrapper(self, sample=None, wait=False):
         if HWR.beamline.sample_changer_maintenance.running == 1:
             logging.getLogger("user_level_log").info(
                 "机械手正在运动，请稍后操作"
@@ -481,6 +481,7 @@ class FlexSampleChanger(AbstractSampleChanger.SampleChanger):
         if self.centring_method == "AUTO_LOOP":
             logging.getLogger("HWR").info("CENTRING_METHOD: auto LOOP CENTRING")
             HWR.beamline.diffractometer.start_auto_sample_centring("LOOP_CENTRING_ONLY")
+            HWR.beamline.diffractometer._wait_ready(30000)
         elif self.centring_method == "MANUAL":
             logging.getLogger("HWR").info("CENTRING_METHOD: MANUAL CENTRING")
 
