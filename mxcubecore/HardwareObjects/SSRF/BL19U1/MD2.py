@@ -368,9 +368,13 @@ class MD2(Microdiff.Microdiff):
         # TODO the hack below overrides the mesh_total_nb_frames from queue entry
         mesh_total_nb_frames = shape.get("num_cols") * shape.get("num_rows")
         """
-        num_rows =  mesh_total_nb_frames / mesh_num_lines
+        num_rows = int(round(mesh_total_nb_frames / mesh_num_lines))
+        is_1d_vertical = int(mesh_num_lines) == 1
+        horiz_mm = 0.0 if is_1d_vertical else (mesh_range["horizontal_range"] / 1000.0)
+        invert_dir = False if is_1d_vertical else True
+
         params = "%0.3f\t" % (end - start)
-        params += "%0.3f\t" % (mesh_range["horizontal_range"] / 1000.0)
+        params += "%0.3f\t" % horiz_mm
         params += "%0.3f\t" % (-mesh_range["vertical_range"] / 1000.0)
         params += "%0.3f\t" % start
         params += "%0.3f\t" % positions["phiy"]
@@ -379,11 +383,11 @@ class MD2(Microdiff.Microdiff):
         params += "%0.3f\t" % positions["sampy"]
         params += "%d\t" % num_rows
         params += "%d\t" % mesh_num_lines
-        params += "%0.3f\t" % exptime_per_frame  # MD expects time per line (per column in MD2)
+        params += "%0.3f\t" % exptime_per_frame  # MD expects time per line
+        params += "%r\t" % invert_dir
         params += "%r\t" % True
         params += "%r\t" % True
-        params += "%r\t" % True
-        print("[RasterScanEX info] Params of startRasterScanEX of exporter method: ",params)
+        print("[RasterScanEX info] Params of startRasterScanEX of exporter method: ", params)
         scan = self.add_command(
             {
                 "type": "exporter",

@@ -31,22 +31,30 @@ class BL19U1Workflow(HardwareObject):
         return False
 
     def abort(self):
+        was_running = (
+            self._state == WFState.RUNNING
+            and self._task is not None
+            and not self._task.ready()
+        )
         self._abort_flag = True
         if self._task and not self._task.ready():
             self._task.kill()
-        # 急停时同步尝试中止正在进行的采集与衍射仪扫描
-        try:
-            collect = getattr(HWR.beamline, "collect", None)
-            if collect is not None and hasattr(collect, "stop_collect"):
-                collect.stop_collect()
-        except Exception as ex:
-            self.log.warning(f"[BL19U1Workflow] abort stop_collect 异常: {ex}")
-        try:
-            diff = getattr(HWR.beamline, "diffractometer", None)
-            if diff is not None and hasattr(diff, "abort"):
-                diff.abort()
-        except Exception as ex:
-            self.log.warning(f"[BL19U1Workflow] abort diffractometer 异常: {ex}")
+
+        # 仅在工作流实际运行中被强行中断时，才急停采集与测角仪
+        if was_running:
+            try:
+                collect = getattr(HWR.beamline, "collect", None)
+                if collect is not None and hasattr(collect, "stop_collect"):
+                    collect.stop_collect()
+            except Exception as ex:
+                self.log.warning(f"[BL19U1Workflow] abort stop_collect 异常: {ex}")
+            try:
+                diff = getattr(HWR.beamline, "diffractometer", None)
+                if diff is not None and hasattr(diff, "abort"):
+                    diff.abort()
+            except Exception as ex:
+                self.log.warning(f"[BL19U1Workflow] abort diffractometer 异常: {ex}")
+
         self._set_state(WFState.ON)
 
     def get_available_workflows(self):
@@ -138,6 +146,9 @@ class BL19U1Workflow(HardwareObject):
             ):
                 dc_params.pop(key, None)
 
+            if hasattr(HWR.beamline.xray_centring, "_ensure_base_dc_params"):
+                HWR.beamline.xray_centring._ensure_base_dc_params(dc_params)
+
             res = dc_params.get("resolution")
             if isinstance(res, (int, float)):
                 dc_params["resolution"] = {"upper": round(float(res), 2)}
@@ -146,12 +157,13 @@ class BL19U1Workflow(HardwareObject):
             fileinfo = dict(dc_params.get("fileinfo") or {})
             new_run = int(fileinfo.get("run_number", 1)) + 1
             prefix = fileinfo.get("prefix", "mesh_osc")
-            suffix = fileinfo.get("suffix", "cbf")
+            suffix = fileinfo.get("suffix") or "cbf"
+            fileinfo["suffix"] = suffix
             fileinfo["run_number"] = new_run
             fileinfo["template"] = f"{prefix}_{new_run}_%004d.{suffix}"
             fileinfo.pop("filename", None)
             dc_params["fileinfo"] = fileinfo
-
+            dc_params["take_snapshots"] = 1
             dc_params["experiment_type"] = "OSC"
             dc_params["processing_online"] = None
             dc_params["motors"] = motor_pos

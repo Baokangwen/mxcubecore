@@ -153,8 +153,9 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         best_1d, score_1d = self._find_best_cell(grid_1d)
         if best_1d is None or score_1d <= 0:
             self.user_log.warning(
-                "[XrayCentring] 1D 线扫未检测到有效衍射，保留 2D 中心位置。"
+                "[XrayCentring] 1D 线扫未检测到有效衍射，移回 2D 中心位置。"
             )
+            diff.move_sync_motors(pos_2d, wait=True)
             return pos_2d
 
         # --- Step 5: 移动到最终 3D 中心并保存 ---
@@ -235,6 +236,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         top = center_y - h_px / 2.0
 
         # 计算左上角点 (left, top) 及中心点电机坐标，与前端 update_shapes 保持一致
+        start_x = center_x if int(num_cols) == 1 else left
         mpos_top_left = diff.get_centred_point_from_coord(
             left, top, return_by_names=True
         )
@@ -269,7 +271,48 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         return grid
 
     # ==================== 扫描与打分辅助方法 ====================
+    def _ensure_base_dc_params(self, params):
+        """冷启动 current_dc_parameters 为空时，补齐 LIMS 入库与采集所需的默认字段"""
+        session = getattr(HWR.beamline, "session", None)
+        session_id = getattr(session, "session_id", None)
 
+        defaults = {
+            "comments": "",
+            "in_interleave": None,
+            "in_queue": False,
+            "take_video": False,
+            "take_snapshots": 1,
+            "shutterless": True,
+            "sessionId": str(session_id) if session_id else "",
+            "sample_reference": {
+                "spacegroup": 0,
+                "cell": "0,0,0,0,0,0",
+                "blSampleId": -1,
+            },
+            "processing": "True",
+            "processing_offline": True,
+            "residues": 200,
+            "dark": 1,
+            "anomalous": False,
+            "skip_images": False,
+            "detector_binning_mode": None,
+            "detector_roi_mode": 0,
+            "do_inducedraddam": False,
+        }
+        for k, v in defaults.items():
+            params.setdefault(k, v)
+
+        # 冷启动未带入能量/透过率/分辨率时，从当前硬件实时读取兜底
+        if "energy" not in params and getattr(HWR.beamline, "energy", None):
+            params["energy"] = round(float(HWR.beamline.energy.get_value()), 4)
+        if "transmission" not in params and getattr(HWR.beamline, "transmission", None):
+            params["transmission"] = round(
+                float(HWR.beamline.transmission.get_value()), 2
+            )
+        if "resolution" not in params and getattr(HWR.beamline, "resolution", None):
+            params["resolution"] = {
+                "upper": round(float(HWR.beamline.resolution.get_value()), 2)
+            }
     def _ensure_fileinfo(self, existing_fileinfo, increment_run=False):
         """补全首次采集时可能缺失的 directory / process_directory / archive_directory"""
         session = HWR.beamline.session
@@ -302,24 +345,30 @@ class BL19U1XrayCentring(AbstractXrayCentring):
     def _build_dozor_params(
         self, fileinfo, num_cols, num_rows, horiz_range, vert_range, start_phi
     ):
-        """按 SimpleDozor 约定构造字典入参（含 RAW_DATA -> /ramdisk 映射及 10001 偏移）"""
-        orig_dir = fileinfo["directory"]
-        if "RAW_DATA" in orig_dir:
-            session = HWR.beamline.session
-            proposal_user = f"{session.proposal_code}{session.proposal_number}"
-            sub_dir = orig_dir.split("RAW_DATA")[1].replace("//", "/").lstrip("/")
-            if sub_dir.startswith(proposal_user):
-                real_dir = os.path.normpath(os.path.join("/ramdisk", sub_dir))
-            else:
-                real_dir = os.path.normpath(
-                    os.path.join("/ramdisk", proposal_user, sub_dir)
-                )
+        """按 SimpleDozor 约定构造字典入参（优先复用 BL19U1Collect 生成的 dozorAllFile 目录）"""
+        collect_params = getattr(HWR.beamline.collect, "current_dc_parameters", None) or {}
+        dozor_all_file = collect_params.get("dozorAllFile")
+
+        if dozor_all_file:
+            real_dir = os.path.dirname(dozor_all_file)
         else:
-            real_dir = orig_dir
+            orig_dir = fileinfo["directory"]
+            if "RAW_DATA" in orig_dir:
+                session = HWR.beamline.session
+                proposal_user = f"{session.proposal_code}{session.proposal_number}"
+                sub_dir = orig_dir.split("RAW_DATA")[1].replace("//", "/").lstrip("/")
+                if sub_dir.startswith(proposal_user):
+                    real_dir = os.path.normpath(os.path.join("/ramdisk", sub_dir))
+                else:
+                    real_dir = os.path.normpath(
+                        os.path.join("/ramdisk", proposal_user, sub_dir)
+                    )
+            else:
+                real_dir = orig_dir
 
         prefix = fileinfo["prefix"]
         run_num = fileinfo["run_number"]
-        suffix = fileinfo.get("suffix", "cbf")
+        suffix = fileinfo.get("suffix") or "cbf"
         template = os.path.join(real_dir, f"{prefix}_{run_num}_?????.{suffix}")
 
         return {
@@ -332,7 +381,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
             "dx_mm": horiz_range / 1000.0,
             "dy_mm": vert_range / 1000.0,
             "exp_time": self.exposure_time,
-            "osc_range": 1.0,
+            "osc_range": 0.0,
             "osc_start": start_phi,
         }
 
@@ -374,6 +423,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         )
 
         mesh_params = dict(collect_hwobj.current_dc_parameters or {})
+        self._ensure_base_dc_params(mesh_params)
         for key in (
             "wavelength",
             "collection_id",
@@ -400,6 +450,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         mesh_params["experiment_type"] = "Mesh"
         mesh_params["processing_online"] = "Mesh"
         mesh_params["motors"] = motors
+        mesh_params["take_snapshots"] = 0 if tag == "XrayCentring_1D" else 1
         mesh_params["mesh_range"] = {
             "horizontal_range": horiz_range,
             "vertical_range": vert_range,
@@ -410,8 +461,8 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 "kappaStart": 0,
                 "phiStart": 0,
                 "start": start_phi,
-                "range": 1.0,
-                "number_of_images": total_images,
+                "range": 0.0,
+                "number_of_images": num_cols,
                 "start_image_number": 1,
                 "overlap": 0,
                 "number_of_passes": 1,
@@ -423,11 +474,14 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         ]
 
         collect_hwobj.current_dc_parameters = mesh_params
-        collect_hwobj.do_collect(tag)
 
-        # 采集完成后主动启动 SimpleDozor 在线打分（绕过队列时不会自动触发）
+        # 提前异步挂起 SimpleDozor（先等 _mesh_files_ready=True，不提前碰 NFS）
+        # 探测器拍完图瞬间即与 LIMS / 切 Phase / MySQL 并行开算
         online_proc = getattr(HWR.beamline, "online_processing", None)
         if online_proc is not None:
+            collect_hwobj._mesh_files_ready = False
+            if hasattr(online_proc, "processing_done_event"):
+                online_proc.processing_done_event.clear()
             dozor_params = self._build_dozor_params(
                 fileinfo=fileinfo,
                 num_cols=num_cols,
@@ -436,7 +490,13 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 vert_range=vert_range,
                 start_phi=start_phi,
             )
-            online_proc.run_processing(dozor_params)
+            gevent.spawn(online_proc.run_processing, dozor_params)
+
+        try:
+            collect_hwobj.do_collect(tag)
+        finally:
+            # 防止 do_collect 异常退出导致 SimpleDozor 一直等待
+            collect_hwobj._mesh_files_ready = True
 
     def _wait_online_processing(self, timeout=120):
         online_proc = getattr(HWR.beamline, "online_processing", None)

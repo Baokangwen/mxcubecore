@@ -181,6 +181,7 @@ class SimpleDozor(AbstractOnlineProcessing):
         self.results_clean = {"heatmap": {}}
         self._raw_grid = None
         self._cached_screen_calib = None
+        self._cached_is_zigzag = None
 
         # 1. 智能判断参数类型
         is_mesh = False
@@ -285,40 +286,15 @@ class SimpleDozor(AbstractOnlineProcessing):
                 return
             is_mesh = True
 
-        # 2. 生成配置文件
-        try:
-            process_dir = str(self.params_dict["process_directory"])
-            dat_file = os.path.join(process_dir, "dozor_input.dat")
-            self.create_processing_input_file(dat_file)
-        except Exception as e:
-            logging.getLogger("HWR").error(
-                f"SimpleDozor: Failed to create input file: {e}"
-            )
-            self.set_processing_status("Failed")
-            self.started = False
-            self.processing_done_event.set()
-            if hasattr(self, "done_event") and self.done_event is not None:
-                self.done_event.set()
-            return
-
-        # 3. 构造命令
-        cmd = [self.dozor_exec]
-        if is_mesh:
-            cmd.append("-mesh")
-        else:
-            cmd.append("-pall")
-
-        cmd.append(dat_file)
-
-        logging.getLogger("HWR").info(
-            f"SimpleDozor: Executing CMD: {' '.join(cmd)}"
-        )
-        
+        # 2. 先等采集端拍完图（_mesh_files_ready 变 True），期间绝对不碰 NFS 路径
         first_img = int(self.params_dict.get("first_image_num", 1))
         template = str(self.params_dict.get("template", ""))
-        first_file = template.replace("?????", f"{first_img:05d}") if "?????" in template else template
+        first_file = (
+            template.replace("?????", f"{first_img:05d}")
+            if "?????" in template
+            else template
+        )
 
-        # 1. 先等采集端拍完图（_mesh_files_ready 变 True），期间绝对不碰 NFS 路径
         collect = HWR.beamline.collect
         if not isinstance(data_collection, dict):
             # run_processing 启动早于 do_collect，必须主动置 False，防止提前碰 NFS 触发 60 秒负缓存
@@ -334,12 +310,16 @@ class SimpleDozor(AbstractOnlineProcessing):
                     break
                 gevent.sleep(0.1)
 
-        # 2. 拍完后再第一次查询 NFS 文件，不会命中 60 秒负缓存
-        logging.getLogger("HWR").info(f"SimpleDozor: Waiting for first image: {first_file}")
+        # 拍完后再第一次查询 NFS 文件，不会命中 60 秒负缓存
+        logging.getLogger("HWR").info(
+            f"SimpleDozor: Waiting for first image: {first_file}"
+        )
         file_wait_start = time.time()
         while not (os.path.exists(first_file) and os.path.getsize(first_file) > 0):
             if time.time() - file_wait_start > 90:
-                logging.getLogger("HWR").error(f"SimpleDozor: Timeout waiting for {first_file}")
+                logging.getLogger("HWR").error(
+                    f"SimpleDozor: Timeout waiting for {first_file}"
+                )
                 self.set_processing_status("Failed")
                 self.started = False
                 self.processing_done_event.set()
@@ -348,6 +328,33 @@ class SimpleDozor(AbstractOnlineProcessing):
                 return
             gevent.sleep(0.2)
         gevent.sleep(0.05)
+
+        # 3. 拍完图后再生成配置文件（此时探测器距离、波长等参数已就位）并构造命令
+        try:
+            process_dir = str(self.params_dict["process_directory"])
+            dat_file = os.path.join(process_dir, "dozor_input.dat")
+            self.create_processing_input_file(dat_file)
+        except Exception as e:
+            logging.getLogger("HWR").error(
+                f"SimpleDozor: Failed to create input file: {e}"
+            )
+            self.set_processing_status("Failed")
+            self.started = False
+            self.processing_done_event.set()
+            if hasattr(self, "done_event") and self.done_event is not None:
+                self.done_event.set()
+            return
+
+        cmd = [self.dozor_exec]
+        if is_mesh:
+            cmd.append("-mesh")
+        else:
+            cmd.append("-pall")
+        cmd.append(dat_file)
+
+        logging.getLogger("HWR").info(
+            f"SimpleDozor: Executing CMD: {' '.join(cmd)}"
+        )
         # 4. 启动进程
         process = None
         try:
@@ -443,16 +450,22 @@ class SimpleDozor(AbstractOnlineProcessing):
         return [r, g, b]
 
     def _is_zigzag(self):
-        """
-        从 beamline 配置读取网格扫描模式是否为 zig-zag
-        """
-        try:
-            mesh_cfg = HWR.beamline.get_default_acquisition_parameters("mesh")
-            if isinstance(mesh_cfg, dict):
-                return mesh_cfg.get("cell_counting", "zig-zag") == "zig-zag"
-        except Exception:
-            pass
-        return True
+      """
+      从 beamline 配置读取网格扫描模式是否为 zig-zag（按次缓存，避免循环中重复查硬件）
+      """
+      cached = getattr(self, "_cached_is_zigzag", None)
+      if cached is not None:
+          return cached
+
+      result = True
+      try:
+          mesh_cfg = HWR.beamline.get_default_acquisition_parameters("mesh")
+          if isinstance(mesh_cfg, dict):
+              result = mesh_cfg.get("cell_counting", "zig-zag") == "zig-zag"
+      except Exception:
+          pass
+      self._cached_is_zigzag = result
+      return result
 
     def _get_grid_dimensions(self):
         """获取前端网格的真实列数 (num_cols) 和行数 (num_rows)"""
@@ -595,16 +608,17 @@ class SimpleDozor(AbstractOnlineProcessing):
             rgb_color = self._get_rgb_from_score(
                 display_score, max_score=effective_max
             )
-            real_x, real_y = self._calc_screen_coords(i)
 
-            # 180° 旋转映射后的 Web Key (1-based index)
+          # 180° 旋转映射后的 Web Key (1-based index)
             _, _, web_key = self._map_frame_to_ui(i)
             data_packet = [display_score, rgb_color]
 
             heatmap[web_key] = data_packet
             score_aligned[i] = display_score
-            x_aligned[i] = real_x
-            y_aligned[i] = real_y
+            if i not in x_aligned:
+                real_x, real_y = self._calc_screen_coords(i)
+                x_aligned[i] = real_x
+                y_aligned[i] = real_y
 
             if i == start_index:
                 logging.getLogger("HWR").info(
@@ -726,10 +740,14 @@ class SimpleDozor(AbstractOnlineProcessing):
             self.results_clean.setdefault("heatmap", {})
 
             # 3. 循环解析
+            last_push_time = 0.0
+            pending_start = None
+            pending_end = None
             try:
                 for line in process.stdout:
-                    if line.strip():
-                        logging.getLogger("HWR").info(f"[DOZOR STDOUT] {line.strip()}")
+                    stripped = line.strip()
+                    if stripped:
+                        logging.getLogger("HWR").debug(f"[DOZOR STDOUT] {stripped}")
                     if "|" in line and "image" not in line and "SPOTS" not in line:
                         try:
                             clean_line = line.replace("|", " ")
@@ -763,19 +781,27 @@ class SimpleDozor(AbstractOnlineProcessing):
                                         "spots_resolution", {}
                                     )[relative_index] = resolution
 
-                                    self.align_processing_results(
-                                        relative_index, relative_index
-                                    )
+                                    if pending_start is None or relative_index < pending_start:
+                                        pending_start = relative_index
+                                    if pending_end is None or relative_index > pending_end:
+                                        pending_end = relative_index
 
-                                    # 发送更新 (带 runId)
-                                    update_payload = self.results_clean.copy()
-                                    update_payload["id"] = run_number
-                                    self.emit(
-                                        "processingResultsUpdate",
-                                        (False, update_payload),
-                                    )
-                                    self._push_grid_result()
-                                    gevent.sleep(0.01)
+                                    now = time.time()
+                                    if now - last_push_time >= 0.3:
+                                        self.align_processing_results(
+                                            pending_start, pending_end
+                                        )
+                                        update_payload = self.results_clean.copy()
+                                        update_payload["id"] = run_number
+                                        self.emit(
+                                            "processingResultsUpdate",
+                                            (False, update_payload),
+                                        )
+                                        self._push_grid_result()
+                                        last_push_time = now
+                                        pending_start = None
+                                        pending_end = None
+                                        gevent.sleep(0)
 
                         except Exception:
                             pass
@@ -783,8 +809,6 @@ class SimpleDozor(AbstractOnlineProcessing):
                 logging.getLogger("HWR").error(
                     f"SimpleDozor: Monitor loop error: {e}"
                 )
-
-            process.wait()
 
             # 4. 结束处理
             total_images = self.params_dict.get("images_num", 0)

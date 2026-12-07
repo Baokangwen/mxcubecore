@@ -1796,9 +1796,9 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
 
         # 水平飞扫覆盖全部格子宽度；垂直步进在 N 行中心之间只有 (N - 1) 个行间距
         self.mesh_range = {
-            "horizontal_range": num_cols * cell_w_um,
-            "vertical_range": max(0, num_rows - 1) * cell_h_um,
-        }
+          "horizontal_range": 0.0 if num_cols == 1 else (num_cols * cell_w_um),
+          "vertical_range": max(0, num_rows - 1) * cell_h_um,
+      }
         self.mesh_center = mesh_center_param
         self.shape = shape
 
@@ -1894,50 +1894,6 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         )
         return xds_directory, auto_directory
 
-    # def move_detector(self, value):
-    #     """
-    #     Descript. : move detector to the set distance
-    #     """
-    #     lower_limit, upper_limit = self.get_detector_distance_limits()
-    #     logging.getLogger("HWR").info(
-    #         "...................value %s, detector movement start..... %s"
-    #         % (value, HWR.beamline.detector.distance.get_value())
-    #     )
-    #     if upper_limit is not None and lower_limit is not None:
-    #         if value >= upper_limit or value <= lower_limit:
-    #             logging.getLogger("HWR").exception(
-    #                 "Can't move detector, the value is out of limits"
-    #             )
-    #             self.stop_collect()
-    #         else:
-    #             try:
-    #                 if HWR.beamline.detector.distance is not None:
-    #                     HWR.beamline.detector.distance.set_value(value, timeout=50)
-    #                     # 30s is not enough for the whole range
-    #             except Exception:
-    #                 logging.getLogger("HWR").exception(
-    #                     "Problems when moving detector!!"
-    #                 )
-    #                 self.stop_collect()
-    #     else:
-    #         logging.getLogger("HWR").exception(
-    #             "Can't get distance limits, not moving detector!!"
-    #         )
-    #     logging.getLogger("HWR").info(
-    #         "....................value %s detector movement finished.....%s"
-    #         % (value, HWR.beamline.detector.distance.get_value())
-    #     )
-
-    # def last_image_saved(self):
-    #     """
-    #         Description: returns the number of images saved once detector was armed
-    #     """
-    #     image_list =  HWR.beamline.detector.get_file_list()
-    #     if image_list is None:
-    #         return 0
-    #     else:
-    #         nimages = len(image_list) - 1  # -1 because there is the master file
-    #         return nimages
     def get_det_filenumber(self):
         number = HWR.beamline.detector.getfilenumber()
         return number
@@ -1998,7 +1954,7 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
             self.log.debug("Preparing detector for %d triggers of %d images (%f sec per image)" %
                            (ntrigger, nframes_per_trigger, oscillation_parameters["exposure_time"]))
         else:
-            ntrigger = len(self.triggers_to_collect)
+            ntrigger = getattr(self, "mesh_num_rows", self.get_mesh_num_lines())
             config["nimages"] = oscillation_parameters["number_of_images"]
 
         """ move after setting energy
