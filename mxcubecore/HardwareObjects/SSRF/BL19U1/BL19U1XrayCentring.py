@@ -280,7 +280,12 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         if not fileinfo.get("process_directory"):
             fileinfo["process_directory"] = session.get_process_directory()
         if not fileinfo.get("archive_directory"):
-            fileinfo["archive_directory"] = session.get_archive_directory()
+            try:
+                pt = qmo.PathTemplate()
+                pt.directory = fileinfo["directory"]
+                fileinfo["archive_directory"] = pt.get_archive_directory()
+            except Exception:
+                fileinfo["archive_directory"] = fileinfo["directory"]
         if not fileinfo.get("suffix"):
             fileinfo["suffix"] = getattr(session, "file_suffix", "cbf") or "cbf"
 
