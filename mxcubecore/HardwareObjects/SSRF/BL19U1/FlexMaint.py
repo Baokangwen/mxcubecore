@@ -284,13 +284,17 @@ class FlexMaint(Equipment):
 
 
     def forceSampleStateInPuck(self):
-        sample = HWR.beamline.sample_changer.get_loaded_sample().get_address()
+        loaded_sample = HWR.beamline.sample_changer.get_loaded_sample()
+        if loaded_sample is None:
+            return "no_loaded_sample"
+        sample = loaded_sample.get_address()
         print("oldsample: ", sample)
         puck_num, pin_num = sample.split(":")
         puck_num = int(puck_num)
         pin_num = int(pin_num)
 
-        self._cmdWriteSampleState(1,puck_num,pin_num,'in_puck')
+        res = self._cmdWriteSampleState(1, puck_num, pin_num, 'in_puck')
+        return True if res is None else res
     def forceSampleStateOnGonio(self):
         sample = HWR.beamline.sample_changer.get_loaded_sample().get_address()
         print("oldsample: ", sample)
@@ -443,8 +447,11 @@ class FlexMaint(Equipment):
         try:
             # 清除机械手存储的上样样品
             res = self.forceSampleStateInPuck()
-        except Exception:
-            res = 'null'
+        except Exception as ex:
+            logging.getLogger("HWR").warning(
+                f"FlexMaint: forceSampleStateInPuck failed: {ex}"
+            )
+            res = False
         # print('res of _do_clear_memory: ',res,type(res))  # null 'str'
         # 清除系统存储的上样样品
         if wait:
