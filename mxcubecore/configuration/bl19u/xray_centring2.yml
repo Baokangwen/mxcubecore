@@ -10,3 +10,4 @@ default_2d_cols: 5           # 自动 2D 网格列数
 default_2d_rows: 5           # 自动 2D 网格行数
 default_1d_rows: 5           # 90° 1D 竖直线扫行数
 exposure_time: 0.1           # 单帧曝光时间 (s)
+mesh_transmission: 10.0      # 2D/1D 扫描透过率 (%)，10.0 表示衰减 90%；设为 null 则不切换
