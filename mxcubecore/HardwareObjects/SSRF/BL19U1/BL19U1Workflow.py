@@ -172,7 +172,7 @@ class BL19U1Workflow(HardwareObject):
                     "exposure_time": 0.1,
                     "start": motor_pos.get("phi", 0.0),
                     "range": 1.0,
-                    "number_of_images": 180,
+                    "number_of_images": 360,
                     "start_image_number": 1,
                     "overlap": 0,
                     "number_of_passes": 1,
