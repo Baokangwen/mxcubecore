@@ -1,8 +1,11 @@
 import logging
+import math
 import os
 import gevent
 import cv2
+import numpy as np
 import lucid3
+from lucid3 import lucid_core as lc
 from mxcubecore import HardwareRepository as HWR
 from mxcubecore.HardwareObjects.abstract.AbstractXrayCentring import (
     AbstractXrayCentring,
@@ -68,12 +71,12 @@ class BL19U1XrayCentring(AbstractXrayCentring):
     ):
         """
         完整 3D X-ray 定心流程：
-        0. 清理旧形状（无人化模式）+ MD2 切 Centring 并执行自动光学粗定心
-        1. 自动创建 2D 网格（结合 lucid3 识别 Loop 中心）并执行 0° 2D Mesh 扫描 + SimpleDozor 打分
-        2. 移动到 2D 最高分点
-        3. Phi 旋转 +90°
-        4. 创建 1D 竖直网格并执行 90° 1D Line 扫描 + SimpleDozor 打分
-        5. 移动到最终 3D 中心、保存定心点并返回电机位置字典
+0. 清理旧形状（无人化模式）+ MD2 切 Centring 并执行自动光学粗定心
+1. 实时读取当前光斑尺寸作为步长，并用 lucid3 圈出 Loop 外接框动态创建 2D 网格，执行 0° 2D Mesh 扫描 + SimpleDozor 打分
+2. 移动到 2D 最高分点
+3. Phi 旋转 +90°
+4. 创建 1D 竖直网格并执行 90° 1D Line 扫描 + SimpleDozor 打分
+5. 移动到最终 3D 中心、保存定心点并返回电机位置字典
         """
         diff = HWR.beamline.diffractometer
         sv = HWR.beamline.sample_view
@@ -129,17 +132,21 @@ class BL19U1XrayCentring(AbstractXrayCentring):
 
             # --- Step 1: 准备 2D 网格并执行 0° 2D Mesh 扫描 ---
             if grid_2d is None:
-                center_x, center_y = self._detect_loop_center()
+                cell_w, cell_h = self._get_beam_cell_size_um()
+                center_x, center_y, num_cols, num_rows = self._detect_loop_bbox(
+                    cell_w=cell_w, cell_h=cell_h
+                )
                 self.user_log.info(
-                    f"[XrayCentring] 1/5 自动创建 2D 网格 (中心像素: {center_x:.1f}, {center_y:.1f})..."
+                    f"[XrayCentring] 1/5 自动创建 2D 网格 ({num_cols}x{num_rows}, "
+                    f"步长 {cell_w:.1f}x{cell_h:.1f}um, 中心像素: {center_x:.1f}, {center_y:.1f})..."
                 )
                 grid_2d = self._create_grid(
                     center_x=center_x,
                     center_y=center_y,
-                    num_cols=self.default_2d_cols,
-                    num_rows=self.default_2d_rows,
-                    cell_w=self.default_cell_width,
-                    cell_h=self.default_cell_height,
+                    num_cols=num_cols,
+                    num_rows=num_rows,
+                    cell_w=cell_w,
+                    cell_h=cell_h,
                     label="XrayCentring_2D",
                 )
             else:
@@ -193,7 +200,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
 
             beam_x, beam_y = HWR.beamline.beam.get_beam_position_on_screen()
             self.user_log.info(
-                f"[XrayCentring] 4/5 创建 1D 竖直网格 (1x{num_rows_1d}) 并启动线扫描..."
+                f"[XrayCentring] 4/5 创建 1D 竖直网格 (1x{num_rows_1d}, 步长 {cell_w:.1f}x{cell_h:.1f}um) 并启动线扫描..."
             )
             grid_1d = self._create_grid(
                 center_x=beam_x,
@@ -251,7 +258,42 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 except Exception as ex:
                     self.log.warning(f"[XrayCentring] 恢复原始透过率失败: {ex}")
 
-    # ==================== lucid3 与网格辅助方法 ====================
+    # ==================== 光斑、lucid3 与网格辅助方法 ====================
+
+    def _get_beam_cell_size_um(self):
+        """实时读取 SSRFBeam.get_beam_size() (mm -> um) 作为网格步长；失败时回退默认值"""
+        cell_w, cell_h = self.default_cell_width, self.default_cell_height
+        beam = getattr(HWR.beamline, "beam", None)
+        if beam is None:
+            return cell_w, cell_h
+
+        try:
+            bx, by = None, None
+            if hasattr(beam, "get_beam_size"):
+                res = beam.get_beam_size()
+                if res and len(res) >= 2:
+                    bx, by = res[0], res[1]
+            if (bx is None or by is None) and hasattr(beam, "get_beam_info"):
+                info = beam.get_beam_info() or {}
+                bx = info.get("size_x")
+                by = info.get("size_y")
+
+            if bx is not None and by is not None:
+                bx, by = float(bx), float(by)
+                if bx > 0 and by > 0:
+                    # SSRFBeam 返回 mm (如 0.05 -> 50.0 um)；若已大于 5 则视作 um 防止误放大
+                    cell_w = round(bx * 1000.0 if bx < 5.0 else bx, 2)
+                    cell_h = round(by * 1000.0 if by < 5.0 else by, 2)
+                    self.log.info(
+                        f"[XrayCentring] 实时读取光斑尺寸作为网格步长: "
+                        f"raw=({bx}, {by}) -> {cell_w:.1f} x {cell_h:.1f} um"
+                    )
+        except Exception as ex:
+            self.log.warning(
+                f"[XrayCentring] 读取光斑尺寸失败，回退默认步长 ({cell_w}x{cell_h} um): {ex}"
+            )
+
+        return cell_w, cell_h
 
     def _grab_camera_image(self):
         """复用 BL19U1Collect 验证过的 _camera.takeSnapshot 接口获取 OpenCV 图像"""
@@ -270,67 +312,179 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         aux_path = getattr(cam, "image_aux", "/tmp/md2imageaux.jpg")
         return cv2.imread(aux_path, cv2.IMREAD_COLOR)
 
-    def _detect_loop_center(self):
-        """用 lucid3 识别 Loop 中心并换算到 MD2 坐标系；失败或越界时回退到光束中心"""
+    def _detect_loop_bbox(self, cell_w=None, cell_h=None):
+        """
+        用 lucid3 (OpenCV) 提取 Loop 轮廓并计算 Loop 头部外接框，
+        按实时光斑步长动态返回 (center_x, center_y, num_cols, num_rows)。
+        识别失败或越界时回退到光束中心 + 默认网格大小。
+        """
+        cell_w = float(cell_w or self.default_cell_width)
+        cell_h = float(cell_h or self.default_cell_height)
         beam_x, beam_y = HWR.beamline.beam.get_beam_position_on_screen()
+        fallback = (beam_x, beam_y, self.default_2d_cols, self.default_2d_rows)
         if not self.use_lucid3:
-            return beam_x, beam_y
+            return fallback
 
         try:
             img = self._grab_camera_image()
             if img is None:
-                self.log.warning("[XrayCentring] 无法获取相机图像，回退到光束中心。")
-                return beam_x, beam_y
+                self.log.warning("[XrayCentring] 无法获取相机图像，回退默认网格。")
+                return fallback
 
             img_h, img_w = img.shape[:2]
             img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-            info, x, y = lucid3.find_loop(img_rgb)
-            if x is not None and y is not None and x > 0 and y > 0:
-                cam = getattr(HWR.beamline.sample_view, "_camera", None) or getattr(
-                    HWR.beamline.sample_view, "camera", None
+
+            # 1. 复用 lucid3.lucid_core 的预处理与轮廓提取
+            gray = (
+                img_rgb[:, :, 0] * 0.299
+                + img_rgb[:, :, 1] * 0.587
+                + img_rgb[:, :, 2] * 0.114
+            )
+            rows, cols = gray.shape
+            min_loop_area = rows * cols * lc.MIN_REL_LOOP_AREA
+
+            s0, s1 = lc.SHRINK_OFFSET
+            w0, w1 = lc.WHITE_BORDER
+
+            truncated = gray[s0 : rows - 2 * s0, s1 : cols - 2 * s1]
+            blurred = cv2.GaussianBlur(truncated, ksize=(11, 9), sigmaX=0)
+            enhanced = lc.enhanceContrast(blurred)
+            lap = cv2.Laplacian(enhanced, cv2.CV_64F, ksize=5)
+            lap_trunc = lap[s0 : rows - 2 * s0, s1 : cols - 2 * s1]
+            smooth_lap = cv2.GaussianBlur(lap_trunc, ksize=(21, 11), sigmaX=0)
+
+            kernel_m = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 3), (3, 1))
+            morph = cv2.morphologyEx(
+                smooth_lap, cv2.MORPH_CLOSE, kernel_m, iterations=lc.CLOSING_ITERATIONS
+            )
+            morph[morph < 0] = 0
+            morph[morph >= 255] = 0
+            morph = np.uint8(morph)
+
+            white_border = lc.addWhiteBorder(morph[:], w0, w1)
+            thresh = lc.computeThreshold(white_border)
+            _, thresh_img = cv2.threshold(white_border, thresh, 255, 0)
+            right_border = lc.addWhiteBorderRight(thresh_img[:], w0, w1)
+            smooth_th = cv2.GaussianBlur(right_border, ksize=(11, 11), sigmaX=0)
+            _, bin_img = cv2.threshold(smooth_th, thresh, 255, cv2.THRESH_BINARY_INV)
+            edges = cv2.Canny(bin_img, 0, 2)
+            edges_dilated = cv2.dilate(edges, np.ones((3, 3), np.uint8), iterations=1)
+
+            res = cv2.findContours(edges_dilated, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+            contours = res[1] if lc.OPENCV3 else res[0]
+            contour = lc.findMaxAreaContour(contours, min_loop_area, debug=False)
+            if contour is None:
+                self.log.warning("[XrayCentring] lucid3 未检测到 Loop 轮廓，回退默认网格。")
+                return fallback
+
+            # 2. 获取 Loop 中心点并把轮廓还原到原图坐标系
+            indices = lc.mapContour(contour, bin_img.shape[1])
+            status, px, py = lc.findLoopPoint(indices, contour)
+            if status != "Coord":
+                self.log.warning(f"[XrayCentring] lucid3 定位失败 ({status})，回退默认网格。")
+                return fallback
+
+            dx = 2 * s0 - w0
+            dy = 2 * s1 - w1
+            loop_x = float(px + dx)
+            loop_y = float(py + dy)
+
+            pts = contour.reshape(-1, 2).astype(float)
+            pts[:, 0] += dx
+            pts[:, 1] += dy
+
+            # 3. 截掉左侧针脚，只取 Loop 头部区域的点算外接框
+            x_right = float(np.max(pts[:, 0]))
+            half_w = max(x_right - loop_x, 10.0)
+            x_left = max(0.0, loop_x - half_w)
+            head_pts = pts[pts[:, 0] >= x_left]
+            if len(head_pts) < 5:
+                head_pts = pts
+
+            bx_min = float(np.min(head_pts[:, 0]))
+            bx_max = float(np.max(head_pts[:, 0]))
+            by_min = float(np.min(head_pts[:, 1]))
+            by_max = float(np.max(head_pts[:, 1]))
+
+            raw_cx = (bx_min + bx_max) / 2.0
+            raw_cy = (by_min + by_max) / 2.0
+            raw_bw = bx_max - bx_min
+            raw_bh = by_max - by_min
+
+            # 保存诊断叠加图（绿=完整轮廓，红=Loop 头部外接框，蓝十字=lucid3中心点）
+            try:
+                vis = img.copy()
+                shifted_cnt = pts.astype(np.int32).reshape(-1, 1, 2)
+                cv2.drawContours(vis, [shifted_cnt], -1, (0, 255, 0), 1)
+                cv2.rectangle(
+                    vis,
+                    (int(bx_min), int(by_min)),
+                    (int(bx_max), int(by_max)),
+                    (0, 0, 255),
+                    2,
                 )
-                view_w = cam.get_width() if (cam and hasattr(cam, "get_width")) else 0
-                view_h = cam.get_height() if (cam and hasattr(cam, "get_height")) else 0
+                cv2.drawMarker(
+                    vis,
+                    (int(loop_x), int(loop_y)),
+                    (255, 0, 0),
+                    cv2.MARKER_CROSS,
+                    16,
+                    2,
+                )
+                cv2.imwrite("/tmp/xray_centring_lucid3_bbox.jpg", vis)
+            except Exception:
+                pass
 
-                # 若 camera 返回的也是原图尺寸，则用 2*beam_pos 估算显示坐标系尺寸
-                if (
-                    view_w <= 0
-                    or view_h <= 0
-                    or (view_w == img_w and beam_x < img_w * 0.35)
-                ):
-                    view_w = beam_x * 2.0
-                    view_h = beam_y * 2.0
+            # 4. 换算到 Sample View 坐标系
+            cam = getattr(HWR.beamline.sample_view, "_camera", None) or getattr(
+                HWR.beamline.sample_view, "camera", None
+            )
+            view_w = cam.get_width() if (cam and hasattr(cam, "get_width")) else 0
+            view_h = cam.get_height() if (cam and hasattr(cam, "get_height")) else 0
+            if view_w <= 0 or view_h <= 0 or (view_w == img_w and beam_x < img_w * 0.35):
+                view_w = beam_x * 2.0
+                view_h = beam_y * 2.0
 
-                sx = float(x) * (float(view_w) / float(img_w))
-                sy = float(y) * (float(view_h) / float(img_h))
+            scale_x = float(view_w) / float(img_w)
+            scale_y = float(view_h) / float(img_h)
+            cx = raw_cx * scale_x
+            cy = raw_cy * scale_y
+            bw_px = raw_bw * scale_x
+            bh_px = raw_bh * scale_y
 
-                if 0 < sx < view_w and 0 < sy < view_h:
-                    self.log.info(
-                        f"[XrayCentring] lucid3 识别成功 ({info}): "
-                        f"raw=({x:.1f}, {y:.1f}) [{img_w}x{img_h}] -> "
-                        f"view=({sx:.1f}, {sy:.1f}) [{view_w:.0f}x{view_h:.0f}]"
-                    )
-                    return sx, sy
-
+            if not (0 < cx < view_w and 0 < cy < view_h):
                 self.log.warning(
-                    f"[XrayCentring] lucid3 换算坐标越界 ({sx:.1f}, {sy:.1f})，回退到光束中心。"
+                    f"[XrayCentring] lucid3 外接框中心越界 ({cx:.1f}, {cy:.1f})，回退默认网格。"
                 )
-            else:
-                self.log.warning(
-                    f"[XrayCentring] lucid3 未识别到 Loop ({info})，回退到光束中心。"
-                )
+                return fallback
+
+            # 5. 按 pixels_per_mm 和实时步长（um）动态计算行列数（加安全上下限）
+            ppm_x, ppm_y = HWR.beamline.diffractometer.get_pixels_per_mm()
+            bw_um = (bw_px / float(ppm_x)) * 1000.0
+            bh_um = (bh_px / float(ppm_y)) * 1000.0
+
+            num_cols = max(3, min(15, int(math.ceil(bw_um / cell_w))))
+            num_rows = max(3, min(15, int(math.ceil(bh_um / cell_h))))
+
+            self.log.info(
+                f"[XrayCentring] lucid3 圈框成功: "
+                f"raw=({raw_cx:.1f}, {raw_cy:.1f}) [{img_w}x{img_h}] -> "
+                f"view=({cx:.1f}, {cy:.1f}) [{view_w:.0f}x{view_h:.0f}] (beam={beam_x:.1f},{beam_y:.1f}), "
+                f"box={bw_um:.0f}x{bh_um:.0f}um, step={cell_w:.1f}x{cell_h:.1f}um -> grid={num_cols}x{num_rows}"
+            )
+            return cx, cy, num_cols, num_rows
+
         except Exception as ex:
-            self.log.warning(f"[XrayCentring] lucid3 识别异常，回退到光束中心: {ex}")
-
-        return beam_x, beam_y
+            self.log.warning(f"[XrayCentring] lucid3 圈框异常，回退默认网格: {ex}")
+            return fallback
 
     def _create_grid(
         self, center_x, center_y, num_cols, num_rows, cell_w, cell_h, label
     ):
         """
         在 sample_view 中按中心像素坐标创建 Grid 并唯一选中：
-        - 按 BL19U1Collect 约定，cp_list[0] 存左上角点 (left, top) 的电机坐标
-        - 使用 sv.add_shape_from_mpos 正确实例化 Grid，避免 Grid() 缺参报错
+- 按 BL19U1Collect 约定，cp_list[0] 存左上角点 (left, top) 的电机坐标
+- 使用 sv.add_shape_from_mpos 正确实例化 Grid，避免 Grid() 缺参报错
         """
         diff = HWR.beamline.diffractometer
         sv = HWR.beamline.sample_view
