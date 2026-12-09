@@ -64,29 +64,79 @@ class BL19U1Workflow(HardwareObject):
                 "name": "Mesh and collect",
                 "path": "MeshAndCollect",
                 "requires": ["grid"],
-                "doc": "Auto Mesh Scan -> SimpleDozor Best Cell -> OSC Collect",
+                "doc": "Selected Grid -> 3D X-ray Centring -> 360° OSC Collect",
+            },
+            {
+                "name": "Auto X-ray Centring & Collect",
+                "path": "AutoMeshAndCollect",
+                "requires": ["samplegrid"],
+                "doc": "Unattended: Optical Centring -> Auto 2D/1D X-ray Centring -> 360° OSC",
             },
             {
                 "name": "X-ray Centring",
                 "path": "XrayCentring",
-                "requires": ["grid"],
-                "doc": "Auto X-ray Centring on grid",
+                "requires": ["samplegrid"],
+                "doc": "Auto Optical + 2D/1D X-ray Centring (reuses grid if selected)",
             },
         ]
 
     def set_values_map(self, params):
         pass
 
+    def _parse_list_arguments(self, list_arguments):
+        """解析 GenericWorkflowQueueEntry 传入的键值列表 ['modelpath', wfpath, 'directory', ..., 'prefix', ...]"""
+        parsed = {}
+        args = list(list_arguments or [])
+        for i in range(0, len(args) - 1, 2):
+            parsed[str(args[i])] = str(args[i + 1])
+
+        wf_fileinfo = {}
+        if parsed.get("directory") and parsed["directory"] != "None":
+            wf_fileinfo["directory"] = parsed["directory"]
+            if "RAW_DATA" in parsed["directory"]:
+                wf_fileinfo["process_directory"] = parsed["directory"].replace(
+                    "RAW_DATA", "PROCESSED_DATA", 1
+                )
+        if parsed.get("prefix") and parsed["prefix"] != "None":
+            wf_fileinfo["prefix"] = parsed["prefix"]
+        if parsed.get("run_number") and parsed["run_number"] != "None":
+            try:
+                wf_fileinfo["run_number"] = int(parsed["run_number"])
+            except ValueError:
+                pass
+
+        sample_lims_id = None
+        raw_sid = parsed.get("sample_lims_id")
+        if raw_sid and raw_sid != "None":
+            try:
+                sample_lims_id = int(raw_sid)
+            except ValueError:
+                pass
+
+        return parsed, (wf_fileinfo or None), sample_lims_id
+
     def start(self, list_arguments):
         """队列执行 GenericWorkflowQueueEntry 时调用的入口"""
         self._abort_flag = False
         self._set_state(WFState.RUNNING)
-        # list_arguments 中通常包含 path/name，按关键字路由
+        parsed, _, _ = self._parse_list_arguments(list_arguments)
+        wf_path = parsed.get("modelpath", "")
         args_str = " ".join(str(a) for a in (list_arguments or []))
-        if "XrayCentring" in args_str or "X-ray Centring" in args_str:
+
+        if wf_path == "AutoMeshAndCollect" or "AutoMeshAndCollect" in args_str:
+            self._task = gevent.spawn(
+                self._run_mesh_and_collect, list_arguments, True
+            )
+        elif (
+            wf_path == "XrayCentring"
+            or "XrayCentring" in args_str
+            or "X-ray Centring" in args_str
+        ):
             self._task = gevent.spawn(self._run_xray_centring, list_arguments)
         else:
-            self._task = gevent.spawn(self._run_mesh_and_collect, list_arguments)
+            self._task = gevent.spawn(
+                self._run_mesh_and_collect, list_arguments, False
+            )
 
     def _get_target_grid(self, fallback_to_last=True):
         """
@@ -105,27 +155,62 @@ class BL19U1Workflow(HardwareObject):
             return grids[-1] if grids else None
         return None
 
-    def _run_mesh_and_collect(self, list_arguments):
+    def _run_mesh_and_collect(self, list_arguments, auto_mode=False):
+        tag = "AutoMeshAndCollect" if auto_mode else "MeshAndCollect"
         try:
-            grid = self._get_target_grid(fallback_to_last=True)
-            if grid is None:
-                raise RuntimeError("未找到可用的网格，请先画网格并保存。")
+            _, wf_fileinfo, sample_lims_id = self._parse_list_arguments(list_arguments)
+            diff = HWR.beamline.diffractometer
 
-            # 1. 调用 3D X-ray 定心（0° 2D Mesh -> +90° 1D 线扫 -> 移到三维旋转轴中心）
-            self.user_log.info(
-                "[MeshAndCollect] 1/2 执行 3D X-ray 定心（0° 2D + 90° 1D）..."
+            if auto_mode:
+                grid = None
+                run_optical = None  # 遵循 xray_centring2.yml 中的 use_optical_centring
+                init_phi = None
+                self.user_log.info(
+                    f"[{tag}] 1/2 启动全自动流程（光学定心 -> 自动 2D 网格 -> 90° 1D 线扫）..."
+                )
+            else:
+                grid = self._get_target_grid(fallback_to_last=True)
+                if grid is None:
+                    raise RuntimeError("未找到可用的网格，请先画网格并保存。")
+                run_optical = False
+                init_phi = (grid.as_dict().get("motor_positions") or {}).get("phi")
+                if init_phi is None:
+                    init_phi = diff.get_positions().get("phi")
+                self.user_log.info(
+                    f"[{tag}] 1/2 执行 3D X-ray 定心（0° 2D + 90° 1D）..."
+                )
+
+            motor_pos = HWR.beamline.xray_centring.run(
+                grid_2d=grid,
+                run_optical=run_optical,
+                wf_fileinfo=wf_fileinfo,
+                sample_lims_id=sample_lims_id,
+                clear_old_shapes=auto_mode,
             )
-            motor_pos = HWR.beamline.xray_centring.run(grid_2d=grid, run_optical=False)
             if self._abort_flag:
                 return
             if not motor_pos:
                 self.user_log.warning(
-                    "[MeshAndCollect] 未检测到有效衍射信号，取消后续 OSC 收集。"
+                    f"[{tag}] 未检测到有效衍射信号，跳过该样品 OSC 收集（继续下一个样品）。"
                 )
                 return
 
+            # 自动模式下，从刚生成的 2D 网格读取其初始正视角度 init_phi
+            if init_phi is None:
+                grids = HWR.beamline.sample_view.get_grids()
+                for g in grids:
+                    gd = g.as_dict()
+                    if gd.get("label") == "XrayCentring_2D":
+                        init_phi = (gd.get("motor_positions") or {}).get("phi")
+                        break
+
+            motor_pos = dict(motor_pos)
+            if init_phi is not None:
+                motor_pos["phi"] = init_phi
+                diff.move_sync_motors({"phi": init_phi}, wait=True)
+
             self.user_log.info(
-                f"[MeshAndCollect] 2/2 三维定心完成，开始 OSC 数据收集: {motor_pos}"
+                f"[{tag}] 2/2 三维定心完成，开始 360° OSC 数据收集: {motor_pos}"
             )
 
             # 2. 构造干净的 OSC 采集参数
@@ -149,11 +234,16 @@ class BL19U1Workflow(HardwareObject):
             if hasattr(HWR.beamline.xray_centring, "_ensure_base_dc_params"):
                 HWR.beamline.xray_centring._ensure_base_dc_params(dc_params)
 
+            if sample_lims_id is not None and sample_lims_id > 0:
+                dc_params.setdefault("sample_reference", {})[
+                    "blSampleId"
+                ] = sample_lims_id
+
             res = dc_params.get("resolution")
             if isinstance(res, (int, float)):
                 dc_params["resolution"] = {"upper": round(float(res), 2)}
 
-            # xray_centring 内部已做过 run_number 递增，这里继续 +1 不会覆盖 1D 线扫文件
+            # 在 1D 线扫的 run_number 基础上再 +1，确保不覆盖 2D/1D 文件
             fileinfo = dict(dc_params.get("fileinfo") or {})
             new_run = int(fileinfo.get("run_number", 1)) + 1
             prefix = fileinfo.get("prefix", "mesh_osc")
@@ -183,21 +273,33 @@ class BL19U1Workflow(HardwareObject):
             ]
 
             collect_hwobj.current_dc_parameters = dc_params
-            collect_hwobj.do_collect("MeshAndCollect")
+            collect_hwobj.do_collect(tag)
 
-            self.user_log.info("[MeshAndCollect] 自动收集完成！")
+            if not self._abort_flag and init_phi is not None:
+                try:
+                    diff.move_sync_motors({"phi": init_phi}, wait=True)
+                except Exception as ex:
+                    self.log.warning(f"[{tag}] 结束后复位 phi 失败: {ex}")
+
+            self.user_log.info(f"[{tag}] 自动收集完成！")
         except Exception as ex:
-            self.log.error(f"[MeshAndCollect] 执行失败: {ex}", exc_info=True)
-            self.user_log.error(f"[MeshAndCollect] 执行失败: {ex}")
+            self.log.error(f"[{tag}] 执行失败: {ex}", exc_info=True)
+            self.user_log.error(f"[{tag}] 执行失败: {ex}")
         finally:
             self._set_state(WFState.ON)
 
     def _run_xray_centring(self, list_arguments):
         try:
+            _, wf_fileinfo, sample_lims_id = self._parse_list_arguments(list_arguments)
             self.user_log.info("[XrayCentring] 启动 X-ray Centring...")
-            # 仅在用户明确选中网格时复用；未选中则返回 None，执行自动光学定心 + lucid3 建网格
+            # 若明确选中了网格则复用；未选中则自动清旧图 + 光学定心 + lucid3 自动建网
             grid = self._get_target_grid(fallback_to_last=False)
-            HWR.beamline.xray_centring.run(grid_2d=grid)
+            HWR.beamline.xray_centring.run(
+                grid_2d=grid,
+                wf_fileinfo=wf_fileinfo,
+                sample_lims_id=sample_lims_id,
+                clear_old_shapes=(grid is None),
+            )
         except Exception as ex:
             self.log.error(f"[XrayCentring] 执行失败: {ex}", exc_info=True)
             self.user_log.error(f"[XrayCentring] 执行失败: {ex}")
