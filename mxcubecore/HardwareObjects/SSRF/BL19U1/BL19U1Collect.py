@@ -224,14 +224,17 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
             h_range_mm = self.mesh_range["horizontal_range"] / 1000.0
             cell_h_mm = getattr(self, "cell_h_um", 50.0) / 1000.0
             num_rows = getattr(self, "mesh_num_rows", 1)
-            v_start_offset_mm = (num_rows - 0.5) * cell_h_mm #落在最底行中心，而非底边框
+            v_start_offset_mm = (num_rows - 0.5) * cell_h_mm  # 落在最底行中心，而非底边框
             motors = self.current_dc_parameters.get("motors")
             if motors:
                 new_motors = dict(motors)
                 if motors.get("phiy") is not None:
                     new_motors["phiy"] = motors["phiy"] - h_range_mm
-                if motors.get("phiz") is not None:
-                    new_motors["phiz"] = motors["phiz"] + v_start_offset_mm
+                phi_rad = math.radians(float(motors.get("phi", 0.0) or 0.0))
+                if motors.get("sampx") is not None:
+                    new_motors["sampx"] = motors["sampx"] + v_start_offset_mm * math.sin(phi_rad)
+                if motors.get("sampy") is not None:
+                    new_motors["sampy"] = motors["sampy"] + v_start_offset_mm * math.cos(phi_rad)
                 self.current_dc_parameters["motors"] = new_motors
         print("[Data collection info] ,current_dc_parameters of motors: ", self.current_dc_parameters["motors"])
         log = logging.getLogger("user_level_log")
@@ -961,36 +964,48 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                 
                 # 2. 获取 Start 值 (兼容 Object 和 Dict)
                 if isinstance(self.mesh_center, dict):
+                    start_phi = self.mesh_center.get('phi', 0.0) or 0.0
                     start_phiy = self.mesh_center.get('phiy', 0)
                     start_phiz = self.mesh_center.get('phiz', 0)
+                    start_sampx = self.mesh_center.get('sampx', 0)
+                    start_sampy = self.mesh_center.get('sampy', 0)
                 else:
+                    start_phi = getattr(self.mesh_center, 'phi', 0.0) or 0.0
                     start_phiy = getattr(self.mesh_center, 'phiy', 0)
                     start_phiz = getattr(self.mesh_center, 'phiz', 0)
+                    start_sampx = getattr(self.mesh_center, 'sampx', 0)
+                    start_sampy = getattr(self.mesh_center, 'sampy', 0)
 
-                # ========================================================
-                # [关键修改] 不再偏移！不再计算几何中心！
-                # 我们认为 start_phiy 就是扫描的起始点
-                # ========================================================
                 h_range_mm = self.mesh_range["horizontal_range"] / 1000.0
                 cell_h_mm = getattr(self, "cell_h_um", 50.0) / 1000.0
                 num_rows = getattr(self, "mesh_num_rows", 1)
                 v_start_offset_mm = (num_rows - 0.5) * cell_h_mm
+
+                phi_rad = math.radians(float(start_phi))
                 center_phiy = start_phiy - h_range_mm
-                center_phiz = start_phiz + v_start_offset_mm
+                center_phiz = start_phiz  # 锁定旋转主轴高度不变
+                center_sampx = start_sampx + v_start_offset_mm * math.sin(phi_rad)
+                center_sampy = start_sampy + v_start_offset_mm * math.cos(phi_rad)
 
                 # 6. 赋值回 real_center
                 if isinstance(real_center, dict):
                     real_center['phiy'] = center_phiy
                     real_center['phiz'] = center_phiz
+                    real_center['sampx'] = center_sampx
+                    real_center['sampy'] = center_sampy
                 else:
                     real_center.phiy = center_phiy
                     real_center.phiz = center_phiz
-                
+                    real_center.sampx = center_sampx
+                    real_center.sampy = center_sampy
+
                 # 赋值生效
                 self.mesh_center = real_center
-                
-                logging.getLogger("HWR").info(f"[RasterFix] Target Start Point: Phiy={center_phiy:.4f}, Phiz={center_phiz:.4f}")
 
+                logging.getLogger("HWR").info(
+                    f"[RasterFix] Target Start Point: Phiy={center_phiy:.4f}, Phiz={center_phiz:.4f}, "
+                    f"Sampx={center_sampx:.4f}, Sampy={center_sampy:.4f}"
+                )
             except Exception as e:
                 logging.getLogger("HWR").error(f"[RasterFix] CRITICAL ERROR: {e}")
             
