@@ -77,6 +77,10 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         self.detector_cover_open = None
         self.images_per_file = None
         self._mesh_files_ready = True
+        self.mesh_num_lines = 1
+        self.mesh_total_nb_frames = 1
+        self.mesh_center = None
+        self.mesh_range = {}
 
     def init(self):
         """
@@ -888,7 +892,7 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         logging.getLogger("HWR").debug("[COLLECT] data_collection_hook takes %f s. " %(data_collection_hook_finish))
 
     def get_mesh_num_lines(self):
-        return self.mesh_num_lines
+        return getattr(self, "mesh_num_lines", 1)
 
     def get_mesh_total_nb_frames(self):
         return self.mesh_total_nb_frames
