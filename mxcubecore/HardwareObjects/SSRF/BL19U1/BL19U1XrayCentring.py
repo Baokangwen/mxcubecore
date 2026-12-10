@@ -394,9 +394,33 @@ class BL19U1XrayCentring(AbstractXrayCentring):
             pts[:, 1] += dy
 
             # 3. 截掉左侧针脚，只取 Loop 头部区域的点算外接框
-            x_right = float(np.max(pts[:, 0]))
-            half_w = max(x_right - loop_x, 10.0)
-            x_left = max(0.0, loop_x - half_w)
+            mask = np.zeros((img_h, img_w), dtype=np.uint8)
+            shifted_cnt = pts.astype(np.int32).reshape(-1, 1, 2)
+            cv2.drawContours(mask, [shifted_cnt], -1, 255, thickness=cv2.FILLED)
+
+            x_right = int(np.clip(np.max(pts[:, 0]), 0, img_w - 1))
+            x_min_all = int(np.clip(np.min(pts[:, 0]), 0, img_w - 1))
+            x_stop = max(x_min_all, x_right - int(img_w * 0.4))
+
+            peak_h = 0
+            peak_x = x_right
+            x_left = x_stop
+            for x in range(x_right, x_stop - 1, -1):
+                ys = np.where(mask[:, x] > 0)[0]
+                h = int(ys[-1] - ys[0]) if len(ys) > 0 else 0
+                if h > peak_h:
+                    peak_h = h
+                    peak_x = x
+                elif peak_h > 10 and x < peak_x - 5 and h <= peak_h * 0.55:
+                    x_left = x
+                    break
+            else:
+                # 若未明显收窄（如结冰较厚），按 Loop 头部约 1.4 倍高度兜底截取
+                x_left = max(
+                    x_stop,
+                    x_right - int(max(peak_h * 1.4, (x_right - loop_x) * 2.5)),
+                )
+
             head_pts = pts[pts[:, 0] >= x_left]
             if len(head_pts) < 5:
                 head_pts = pts
@@ -504,7 +528,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
             center_x, center_y, return_by_names=True
         )
         beam_x, beam_y = HWR.beamline.beam.get_beam_position_on_screen()
-
+        beam_info = HWR.beamline.beam.get_beam_info() or {}
         grid = sv.add_shape_from_mpos([mpos_top_left, mpos_center], (left, top), "G")
         grid.update_from_dict(
             {
@@ -519,6 +543,12 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 "height": float(h_px),
                 "pixels_per_mm": [px_per_mm_x, px_per_mm_y],
                 "beam_pos": [beam_x, beam_y],
+                "beam_width": float(beam_info.get("size_x", 0.05) or 0.05),
+                "beam_height": float(beam_info.get("size_y", 0.05) or 0.05),
+                "cell_count_fun": "zig-zag",
+                "state": "SAVED",
+                "selected": True,
+                "name": label,
                 "label": label,
             }
         )
@@ -530,10 +560,13 @@ class BL19U1XrayCentring(AbstractXrayCentring):
             sv.select_shape(grid.id)
         if hasattr(sv, "emit"):
             sv.emit("shapesChanged")
+        logging.getLogger("HWR").info(f"[XrayCentring] Grid as_dict: {grid.as_dict()}")
+        if hasattr(sv, "emit"):
+            sv.emit("shapesChanged")
+        gevent.sleep(1.5)
         return grid
 
     # ==================== 扫描与打分辅助方法 ====================
-
     def _ensure_base_dc_params(self, params):
         """冷启动 current_dc_parameters 为空时，补齐 LIMS 入库与采集所需的默认字段"""
         session = getattr(HWR.beamline, "session", None)
@@ -731,7 +764,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         # 刷新 BL19U1Collect 内部的 mesh_* 实例属性，且 mesh_center 需为 CentredPosition 对象
         mesh_center_obj = qmo.CentredPosition(motors)
         collect_hwobj.set_mesh_scan_parameters(
-            num_cols,
+            num_rows,
             total_images,
             mesh_center_obj,
             {"horizontal_range": horiz_range, "vertical_range": vert_range},
