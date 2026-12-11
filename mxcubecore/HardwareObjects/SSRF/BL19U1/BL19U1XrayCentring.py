@@ -30,6 +30,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         self.default_1d_rows = 5
         self.exposure_time = 0.1
         self.mesh_transmission = 10.0
+        self.target_phiz = 0.059
 
     def init(self):
         super().init()
@@ -129,6 +130,47 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                     self.log.warning(
                         f"[XrayCentring] MD2 光学定心异常，继续尝试 lucid3 定位: {ex}"
                     )
+                    
+            # --- Step 0.5: 显式对齐 phiz 旋转主轴基准（必须在 lucid3 抓图建框前完成） ---
+            if grid_2d is None and self.target_phiz is not None:
+                try:
+                    phiz_motor = getattr(diff, "phizMotor", None) or getattr(
+                        diff, "centringPhiz", None
+                    )
+                    if phiz_motor is not None:
+                        curr_phiz = phiz_motor.get_value()
+                    else:
+                        curr_phiz = (diff.get_positions() or {}).get("phiz")
+
+                    if (
+                        curr_phiz is None
+                        or abs(float(curr_phiz) - self.target_phiz) > 0.002
+                    ):
+                        self.user_log.info(
+                            f"[XrayCentring] 对齐 phiz 基准: {curr_phiz} -> {self.target_phiz:.4f} mm"
+                        )
+                        if phiz_motor is not None and hasattr(phiz_motor, "set_value"):
+                            phiz_motor.set_value(self.target_phiz)
+                            if hasattr(diff, "_wait_ready"):
+                                diff._wait_ready(30000)
+                            elif hasattr(diff, "wait_ready"):
+                                diff.wait_ready()
+                        else:
+                            diff.move_sync_motors({"phiz": self.target_phiz}, wait=True)
+                        gevent.sleep(0.3)
+
+                        after_phiz = (
+                            phiz_motor.get_value()
+                            if phiz_motor is not None
+                            else (diff.get_positions() or {}).get("phiz")
+                        )
+                        self.user_log.info(
+                            f"[XrayCentring] phiz 基准对齐完成，当前回读: {after_phiz}"
+                        )
+                except Exception as ex:
+                    self.log.warning(
+                        f"[XrayCentring] 对齐 phiz 基准异常（继续执行）: {ex}"
+                    )
 
             # --- Step 1: 准备 2D 网格并执行 0° 2D Mesh 扫描 ---
             if grid_2d is None:
@@ -170,7 +212,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
 
             # --- Step 2: 移动到 2D 最高分点 ---
             cx_2d, cy_2d = self._cell_index_to_screen_coord(grid_2d, best_2d)
-            pos_2d = self._cell_index_to_motor_pos(grid_2d, best_2d)
+            pos_2d = self._calc_2d_weighted_motor_pos(grid_2d, best_2d)
             self.user_log.info(
                 f"[XrayCentring] 2/5 锁定 2D 最佳点 Cell={best_2d} (Score={score_2d:.1f})，移动到位..."
             )
@@ -228,7 +270,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 return pos_2d
 
             # --- Step 5: 移动到最终 3D 中心并保存 ---
-            pos_3d = self._cell_index_to_motor_pos(grid_1d, best_1d)
+            pos_3d = self._calc_1d_weighted_motor_pos(grid_1d, best_1d)
             self.user_log.info(
                 f"[XrayCentring] 5/5 锁定 1D 最佳点 Cell={best_1d} (Score={score_1d:.1f})，移动到最终 3D 中心..."
             )
@@ -992,7 +1034,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         idx0 = cell_idx - 1
         row = idx0 // num_cols
         col_in_row = idx0 % num_cols
-        col = (num_cols - 1 - col_in_row) if (row % 2 == 1) else col_in_row
+        col = col_in_row
 
         px_per_mm_x, px_per_mm_y = HWR.beamline.diffractometer.get_pixels_per_mm()
         cx = left + (col + 0.5) * (cell_w / 1000.0) * px_per_mm_x
@@ -1018,7 +1060,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         idx0 = int(cell_idx) - 1
         row = idx0 // num_cols
         col_in_row = idx0 % num_cols
-        col = (num_cols - 1 - col_in_row) if (row % 2 == 1) else col_in_row
+        col = col_in_row
 
         dx_mm = (col + 0.5) * (cell_w / 1000.0)
         dy_mm = (row + 0.5) * (cell_h / 1000.0)
@@ -1039,3 +1081,95 @@ class BL19U1XrayCentring(AbstractXrayCentring):
             "sampx": round(sampx, 4),
             "sampy": round(sampy, 4),
         }
+    
+    def _calc_1d_weighted_motor_pos(self, grid_1d, fallback_cell):
+        """用 1D 热力图得分加权质心计算亚格精度 3D 电机坐标"""
+        diff = HWR.beamline.diffractometer
+        gd = grid_1d.as_dict()
+        mpos = gd.get("motor_positions") or gd.get("motors")
+        if not mpos:
+            return self._cell_index_to_motor_pos(grid_1d, fallback_cell)
+
+        result = getattr(grid_1d, "result", None) or {}
+        heatmap = result.get("heatmap", result) if isinstance(result, dict) else {}
+        w_sum, r_sum = 0.0, 0.0
+        for cell_key, val in heatmap.items():
+            try:
+                score = float(val[0]) if isinstance(val, (list, tuple)) else float(val)
+                if score > 0:
+                    w_sum += score
+                    r_sum += score * (int(cell_key) - 1)
+            except Exception:
+                continue
+
+        if w_sum <= 0:
+            return self._cell_index_to_motor_pos(grid_1d, fallback_cell)
+
+        row_f = r_sum / w_sum
+        cell_w = float(gd.get("cell_width", 0)) + float(gd.get("cell_h_space", 0))
+        cell_h = float(gd.get("cell_height", 0)) + float(gd.get("cell_v_space", 0))
+        dx_mm = 0.5 * (cell_w / 1000.0)
+        dy_mm = (row_f + 0.5) * (cell_h / 1000.0)
+
+        phi_deg = float(mpos.get("phi", diff.phiMotor.get_value()) or 0.0)
+        phi_rad = math.radians(phi_deg)
+        dir_y = getattr(getattr(diff, "centringPhiy", None), "direction", -1) or -1
+
+        return {
+            "phi": round(phi_deg, 2),
+            "phiz": round(float(mpos["phiz"]), 4),
+            "phiy": round(float(mpos["phiy"]) + dir_y * dx_mm, 4),
+            "sampx": round(float(mpos["sampx"]) + dy_mm * math.sin(phi_rad), 4),
+            "sampy": round(float(mpos["sampy"]) + dy_mm * math.cos(phi_rad), 4),
+        }
+    
+    def _calc_2d_weighted_motor_pos(self, grid_2d, best_cell):
+      """以 2D 最高分格为中心，取 3x3 邻域做得分加权质心，消除 50um 网格离散误差"""
+      diff = HWR.beamline.diffractometer
+      gd = grid_2d.as_dict()
+      mpos = gd.get("motor_positions") or gd.get("motors")
+      if not mpos:
+          return self._cell_index_to_motor_pos(grid_2d, best_cell)
+
+      num_cols = int(gd.get("num_cols", 1) or 1)
+      best_idx0 = int(best_cell) - 1
+      best_r, best_c = best_idx0 // num_cols, best_idx0 % num_cols
+
+      result = getattr(grid_2d, "result", None) or {}
+      heatmap = result.get("heatmap", result) if isinstance(result, dict) else {}
+      w_sum, r_sum, c_sum = 0.0, 0.0, 0.0
+      for cell_key, val in heatmap.items():
+          try:
+              score = float(val[0]) if isinstance(val, (list, tuple)) else float(val)
+              if score <= 0:
+                  continue
+              idx0 = int(cell_key) - 1
+              r, c = idx0 // num_cols, idx0 % num_cols
+              if abs(r - best_r) <= 1 and abs(c - best_c) <= 1:
+                  w_sum += score
+                  r_sum += score * r
+                  c_sum += score * c
+          except Exception:
+              continue
+
+      if w_sum <= 0:
+          return self._cell_index_to_motor_pos(grid_2d, best_cell)
+
+      row_f = r_sum / w_sum
+      col_f = c_sum / w_sum
+      cell_w = float(gd.get("cell_width", 0)) + float(gd.get("cell_h_space", 0))
+      cell_h = float(gd.get("cell_height", 0)) + float(gd.get("cell_v_space", 0))
+      dx_mm = (col_f + 0.5) * (cell_w / 1000.0)
+      dy_mm = (row_f + 0.5) * (cell_h / 1000.0)
+
+      phi_deg = float(mpos.get("phi", diff.phiMotor.get_value()) or 0.0)
+      phi_rad = math.radians(phi_deg)
+      dir_y = getattr(getattr(diff, "centringPhiy", None), "direction", -1) or -1
+
+      return {
+          "phi": round(phi_deg, 2),
+          "phiz": round(float(mpos["phiz"]), 4),
+          "phiy": round(float(mpos["phiy"]) + dir_y * dx_mm, 4),
+          "sampx": round(float(mpos["sampx"]) + dy_mm * math.sin(phi_rad), 4),
+          "sampy": round(float(mpos["sampy"]) + dy_mm * math.cos(phi_rad), 4),
+      }
