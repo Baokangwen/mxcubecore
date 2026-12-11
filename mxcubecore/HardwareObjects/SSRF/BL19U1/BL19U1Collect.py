@@ -222,14 +222,19 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         print("get in do_collect method**************************************")
         if self.current_dc_parameters.get("experiment_type") == "Mesh" and getattr(self, "mesh_range", None):
             h_range_mm = self.mesh_range["horizontal_range"] / 1000.0
+            cell_w_mm = getattr(self, "cell_w_um", 50.0) / 1000.0
             cell_h_mm = getattr(self, "cell_h_um", 50.0) / 1000.0
+            num_cols = getattr(self, "mesh_num_cols", 1)
             num_rows = getattr(self, "mesh_num_rows", 1)
             v_start_offset_mm = (num_rows - 0.5) * cell_h_mm  # 落在最底行中心，而非底边框
             motors = self.current_dc_parameters.get("motors")
             if motors:
                 new_motors = dict(motors)
                 if motors.get("phiy") is not None:
-                    new_motors["phiy"] = motors["phiy"] - h_range_mm
+                    if num_cols <= 1:
+                        new_motors["phiy"] = motors["phiy"] - 0.5 * cell_w_mm
+                    else:
+                        new_motors["phiy"] = motors["phiy"] - h_range_mm
                 phi_rad = math.radians(float(motors.get("phi", 0.0) or 0.0))
                 if motors.get("sampx") is not None:
                     new_motors["sampx"] = motors["sampx"] + v_start_offset_mm * math.sin(phi_rad)
@@ -475,15 +480,19 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                 raise Exception("[COLLECT] Error setting wavelength: %s" % ex)
 
         elif "energy" in self.current_dc_parameters:
-            log.info(
-                "Collection: Setting energy to %.3f",
-                self.current_dc_parameters["energy"],
-            )
             try:
-                self.set_energy(self.current_dc_parameters["energy"])
-                wl = 12.398 / self.current_dc_parameters["energy"]
-                HWR.beamline.detector.set_wavelength(wl)
-
+                target_energy = self.current_dc_parameters["energy"]
+                curr_energy = HWR.beamline.energy.get_value()
+                if curr_energy is None or abs(float(curr_energy) - float(target_energy)) > 0.002:
+                    log.info(
+                        "Collection: Setting energy to %.3f",
+                        target_energy,
+                    )
+                    self.set_energy(target_energy)
+                    wl = 12.398 / target_energy
+                    HWR.beamline.detector.set_wavelength(wl)
+                else:
+                    wl = 12.398 / float(curr_energy)
             except Exception as ex:
                 log.error("Collection: cannot set beamline energy.")
                 logging.getLogger("HWR").error(
@@ -977,12 +986,18 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                     start_sampy = getattr(self.mesh_center, 'sampy', 0)
 
                 h_range_mm = self.mesh_range["horizontal_range"] / 1000.0
+                cell_w_mm = getattr(self, "cell_w_um", 50.0) / 1000.0
                 cell_h_mm = getattr(self, "cell_h_um", 50.0) / 1000.0
+                num_cols = getattr(self, "mesh_num_cols", 1)
                 num_rows = getattr(self, "mesh_num_rows", 1)
                 v_start_offset_mm = (num_rows - 0.5) * cell_h_mm
 
                 phi_rad = math.radians(float(start_phi))
-                center_phiy = start_phiy - h_range_mm
+                # 1D 竖直扫描时 h_range_mm=0，需从左外边缘右移半格对齐到网格中轴（即 2D 最佳点）
+                if num_cols <= 1:
+                    center_phiy = start_phiy - 0.5 * cell_w_mm
+                else:
+                    center_phiy = start_phiy - h_range_mm
                 center_phiz = start_phiz  # 锁定旋转主轴高度不变
                 center_sampx = start_sampx + v_start_offset_mm * math.sin(phi_rad)
                 center_sampy = start_sampy + v_start_offset_mm * math.cos(phi_rad)
@@ -1133,7 +1148,7 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         success_msg = "Data collection successful"
         if self.current_dc_parameters.get("experiment_type") == "Mesh":
             real_total_frames = getattr(self, "mesh_total_nb_frames", 1)
-            real_num_lines = getattr(self, "mesh_num_lines", 1)
+            real_num_lines = getattr(self, "mesh_num_rows", getattr(self, "mesh_num_lines", 1))
             self.current_dc_parameters["oscillation_sequence"][0]["number_of_images"] = real_total_frames
             self.current_dc_parameters["oscillation_sequence"][0]["number_of_lines"] = real_num_lines
 
@@ -1231,7 +1246,7 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                 # =========================================================
                 try:
                     real_total_frames = getattr(self, "mesh_total_nb_frames", 1)
-                    real_num_lines = getattr(self, "mesh_num_lines", 1)
+                    real_num_lines = getattr(self, "mesh_num_rows", getattr(self, "mesh_num_lines", 1))
                     
                     # 1. 纠正行列数
                     self.current_dc_parameters["oscillation_sequence"][0]["number_of_images"] = real_total_frames
@@ -1964,7 +1979,7 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                 ntrigger = self.get_mesh_total_nb_frames()  #这个参数是行*列数
                 nframes_per_trigger = 1  # by definition of Dectris EXTE mode
             else:
-                ntrigger = self.get_mesh_num_lines()
+                ntrigger = getattr(self, "mesh_num_rows", self.get_mesh_num_lines())
 
             # config["nimages"] = round(self.get_mesh_total_nb_frames() / ntrigger);  # TODO restore use of input param nframes_per_trigger when its value is correct
             #改
@@ -2072,7 +2087,7 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                                                              )
         logging.getLogger("HWR").debug("the config[frame_time]: %d " %(config["frame_time"]))
         is_mesh = self.current_dc_parameters["experiment_type"] == "Mesh"
-        mesh_lines = self.get_mesh_num_lines() if is_mesh else 0
+        mesh_lines = getattr(self, "mesh_num_rows", self.get_mesh_num_lines()) if is_mesh else 0
         return HWR.beamline.detector.prepare_acquisition(0,
                                                          config["omega_start"],
                                                          config["omega_increment"],

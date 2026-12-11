@@ -170,7 +170,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
 
             # --- Step 2: 移动到 2D 最高分点 ---
             cx_2d, cy_2d = self._cell_index_to_screen_coord(grid_2d, best_2d)
-            pos_2d = diff.get_centred_point_from_coord(cx_2d, cy_2d, return_by_names=True)
+            pos_2d = self._cell_index_to_motor_pos(grid_2d, best_2d)
             self.user_log.info(
                 f"[XrayCentring] 2/5 锁定 2D 最佳点 Cell={best_2d} (Score={score_2d:.1f})，移动到位..."
             )
@@ -228,15 +228,15 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 return pos_2d
 
             # --- Step 5: 移动到最终 3D 中心并保存 ---
-            cx_1d, cy_1d = self._cell_index_to_screen_coord(grid_1d, best_1d)
-            pos_3d = diff.get_centred_point_from_coord(cx_1d, cy_1d, return_by_names=True)
+            pos_3d = self._cell_index_to_motor_pos(grid_1d, best_1d)
             self.user_log.info(
                 f"[XrayCentring] 5/5 锁定 1D 最佳点 Cell={best_1d} (Score={score_1d:.1f})，移动到最终 3D 中心..."
             )
             diff.move_sync_motors(pos_3d, wait=True)
 
             if hasattr(HWR.beamline.sample_view, "add_shape_from_mpos"):
-                HWR.beamline.sample_view.add_shape_from_mpos([pos_3d], (cx_1d, cy_1d), "P")
+                bx, by = HWR.beamline.beam.get_beam_position_on_screen()
+                HWR.beamline.sample_view.add_shape_from_mpos([pos_3d], (bx, by), "P")
 
             self.user_log.info(f"[XrayCentring] 三维 X-ray 定心完成！最终位置: {pos_3d}")
             return pos_3d
@@ -393,42 +393,84 @@ class BL19U1XrayCentring(AbstractXrayCentring):
             pts[:, 0] += dx
             pts[:, 1] += dy
 
-            # 3. 截掉左侧针脚，只取 Loop 头部区域的点算外接框
+            # 3. 截掉尖端冰丝与左侧斜杆，只取 Loop 头部主体算外接框
             mask = np.zeros((img_h, img_w), dtype=np.uint8)
             shifted_cnt = pts.astype(np.int32).reshape(-1, 1, 2)
             cv2.drawContours(mask, [shifted_cnt], -1, 255, thickness=cv2.FILLED)
 
-            x_right = int(np.clip(np.max(pts[:, 0]), 0, img_w - 1))
-            x_min_all = int(np.clip(np.min(pts[:, 0]), 0, img_w - 1))
-            x_stop = max(x_min_all, x_right - int(img_w * 0.4))
+            # 开运算滤除尖端细冰丝和毛刺，不明显缩小 Loop 主体
+            open_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+            clean_mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_k)
+            if cv2.countNonZero(clean_mask) > 50:
+                mask = clean_mask
 
+            fg_xs = np.where(np.any(mask > 0, axis=0))[0]
+            if len(fg_xs) == 0:
+                return fallback
+
+            x_right_raw = int(fg_xs[-1])
+            x_min_all = int(fg_xs[0])
+            x_stop = max(x_min_all, x_right_raw - int(img_w * 0.38))
+
+            # 先统计每列高度和中轴 y，找到 Loop 最宽截面 (peak_x, peak_h, peak_cy)
+            col_stats = {}
             peak_h = 0
-            peak_x = x_right
-            x_left = x_stop
-            for x in range(x_right, x_stop - 1, -1):
+            peak_x = x_right_raw
+            peak_cy = loop_y
+            for x in range(x_right_raw, x_stop - 1, -1):
                 ys = np.where(mask[:, x] > 0)[0]
-                h = int(ys[-1] - ys[0]) if len(ys) > 0 else 0
-                if h > peak_h:
-                    peak_h = h
-                    peak_x = x
-                elif peak_h > 10 and x < peak_x - 5 and h <= peak_h * 0.55:
+                if len(ys) > 0:
+                    y0, y1 = int(ys[0]), int(ys[-1])
+                    h = y1 - y0
+                    cy_col = 0.5 * (y0 + y1)
+                    col_stats[x] = (y0, y1, h, cy_col)
+                    if h > peak_h:
+                        peak_h = h
+                        peak_x = x
+                        peak_cy = cy_col
+
+            # 裁掉右端细尖（高度低于峰值 20% 的列）
+            x_right = peak_x
+            for x in range(x_right_raw, peak_x - 1, -1):
+                st = col_stats.get(x)
+                if st and st[2] >= max(6, peak_h * 0.20):
+                    x_right = x
+                    break
+
+            # 从 peak_x 往左找颈部截断点：遇到收窄 (<=65%) 或斜杆导致中轴爬升 (>35% peak_h) 即截断
+            max_left_span = int(max(peak_h * 0.85, (x_right - peak_x) * 1.4))
+            x_left_limit = max(x_stop, peak_x - max_left_span)
+            x_left = x_left_limit
+            for x in range(peak_x - 5, x_left_limit - 1, -1):
+                st = col_stats.get(x)
+                if not st:
+                    x_left = x + 1
+                    break
+                _, _, h, cy_col = st
+                if peak_h > 10 and (
+                    h <= peak_h * 0.65 or abs(cy_col - peak_cy) > peak_h * 0.35
+                ):
                     x_left = x
                     break
+
+            head_ys_min = [
+                col_stats[x][0]
+                for x in range(x_left, x_right + 1)
+                if x in col_stats and col_stats[x][2] >= max(4, peak_h * 0.15)
+            ]
+            head_ys_max = [
+                col_stats[x][1]
+                for x in range(x_left, x_right + 1)
+                if x in col_stats and col_stats[x][2] >= max(4, peak_h * 0.15)
+            ]
+            if not head_ys_min:
+                bx_min, bx_max = float(np.min(pts[:, 0])), float(np.max(pts[:, 0]))
+                by_min, by_max = float(np.min(pts[:, 1])), float(np.max(pts[:, 1]))
             else:
-                # 若未明显收窄（如结冰较厚），按 Loop 头部约 1.4 倍高度兜底截取
-                x_left = max(
-                    x_stop,
-                    x_right - int(max(peak_h * 1.4, (x_right - loop_x) * 2.5)),
-                )
-
-            head_pts = pts[pts[:, 0] >= x_left]
-            if len(head_pts) < 5:
-                head_pts = pts
-
-            bx_min = float(np.min(head_pts[:, 0]))
-            bx_max = float(np.max(head_pts[:, 0]))
-            by_min = float(np.min(head_pts[:, 1]))
-            by_max = float(np.max(head_pts[:, 1]))
+                bx_min = float(x_left)
+                bx_max = float(x_right)
+                by_min = float(min(head_ys_min))
+                by_max = float(max(head_ys_max))
 
             raw_cx = (bx_min + bx_max) / 2.0
             raw_cy = (by_min + by_max) / 2.0
@@ -487,8 +529,8 @@ class BL19U1XrayCentring(AbstractXrayCentring):
             bw_um = (bw_px / float(ppm_x)) * 1000.0
             bh_um = (bh_px / float(ppm_y)) * 1000.0
 
-            num_cols = max(3, min(15, int(math.ceil(bw_um / cell_w))))
-            num_rows = max(3, min(15, int(math.ceil(bh_um / cell_h))))
+            num_cols = max(3, min(15, int(bw_um / cell_w + 0.35)))
+            num_rows = max(3, min(15, int(bh_um / cell_h + 0.35)))
 
             self.log.info(
                 f"[XrayCentring] lucid3 圈框成功: "
@@ -568,7 +610,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
 
     # ==================== 扫描与打分辅助方法 ====================
     def _ensure_base_dc_params(self, params):
-        """冷启动 current_dc_parameters 为空时，补齐 LIMS 入库与采集所需的默认字段"""
+        """补齐 LIMS 入库与采集所需的默认字段，并同步当前实时硬件参数"""
         session = getattr(HWR.beamline, "session", None)
         session_id = getattr(session, "session_id", None)
 
@@ -580,11 +622,6 @@ class BL19U1XrayCentring(AbstractXrayCentring):
             "take_snapshots": 1,
             "shutterless": True,
             "sessionId": str(session_id) if session_id else "",
-            "sample_reference": {
-                "spacegroup": 0,
-                "cell": "0,0,0,0,0,0",
-                "blSampleId": -1,
-            },
             "processing": "True",
             "processing_offline": True,
             "residues": 200,
@@ -598,24 +635,57 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         for k, v in defaults.items():
             params.setdefault(k, v)
 
-        # 冷启动未带入能量/透过率/分辨率时，从当前硬件实时读取兜底
-        if "energy" not in params and getattr(HWR.beamline, "energy", None):
-            params["energy"] = round(float(HWR.beamline.energy.get_value()), 4)
-        if "transmission" not in params and getattr(HWR.beamline, "transmission", None):
-            params["transmission"] = round(
-                float(HWR.beamline.transmission.get_value()), 2
-            )
-        if "resolution" not in params and getattr(HWR.beamline, "resolution", None):
-            params["resolution"] = {
-                "upper": round(float(HWR.beamline.resolution.get_value()), 2)
-            }
+        # 深拷贝 sample_reference，防止多针连跑时浅拷贝串改 blSampleId
+        sample_ref = dict(
+            params.get("sample_reference")
+            or {"spacegroup": 0, "cell": "0,0,0,0,0,0", "blSampleId": -1}
+        )
+        params["sample_reference"] = sample_ref
+
+        # 每次实时同步当前线站硬件的能量/透过率/分辨率，避免沿用上一针的旧缓存
+        try:
+            if getattr(HWR.beamline, "energy", None) is not None:
+                val = HWR.beamline.energy.get_value()
+                if val is not None:
+                    params["energy"] = round(float(val), 4)
+        except Exception as ex:
+            self.log.warning(f"[XrayCentring] 读取实时能量失败: {ex}")
+
+        try:
+            if getattr(HWR.beamline, "transmission", None) is not None:
+                val = HWR.beamline.transmission.get_value()
+                if val is not None:
+                    params["transmission"] = round(float(val), 2)
+        except Exception as ex:
+            self.log.warning(f"[XrayCentring] 读取实时透过率失败: {ex}")
+
+        try:
+            if getattr(HWR.beamline, "resolution", None) is not None:
+                val = HWR.beamline.resolution.get_value()
+                if val is not None:
+                    params["resolution"] = {"upper": round(float(val), 2)}
+        except Exception as ex:
+            self.log.warning(f"[XrayCentring] 读取实时分辨率失败: {ex}")
 
     def _ensure_fileinfo(
         self, existing_fileinfo, increment_run=False, override_fileinfo=None
     ):
-        """按队列传入样品路径初始化 fileinfo，并在目标目录/ramdisk 已有同名首帧时自动顺延 run_number"""
+        """按队列传入样品路径初始化 fileinfo，换样品时重算 archive 目录与 run_number，并自动避让已有文件"""
         session = HWR.beamline.session
         fileinfo = dict(existing_fileinfo or {})
+
+        # 判断是否切换到了新样品的目录或前缀
+        dir_changed = bool(
+            override_fileinfo
+            and override_fileinfo.get("directory")
+            and override_fileinfo["directory"] != fileinfo.get("directory")
+        )
+        prefix_changed = bool(
+            override_fileinfo
+            and override_fileinfo.get("prefix")
+            and override_fileinfo["prefix"] != fileinfo.get("prefix")
+        )
+
         if override_fileinfo:
             for k in (
                 "directory",
@@ -627,6 +697,17 @@ class BL19U1XrayCentring(AbstractXrayCentring):
             ):
                 if override_fileinfo.get(k):
                     fileinfo[k] = override_fileinfo[k]
+
+        # 换目录时，如果外部没显式传 archive/process 目录，强制清掉旧值重新计算
+        if dir_changed:
+            if not override_fileinfo.get("archive_directory"):
+                fileinfo.pop("archive_directory", None)
+            if not override_fileinfo.get("process_directory"):
+                fileinfo.pop("process_directory", None)
+
+        # 换目录或换前缀时，如果外部没指定 run_number，重置回 1
+        if (dir_changed or prefix_changed) and not override_fileinfo.get("run_number"):
+            fileinfo["run_number"] = 1
 
         if not fileinfo.get("directory"):
             fileinfo["directory"] = session.get_image_directory()
@@ -654,7 +735,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         prefix = fileinfo.get("prefix") or "xray_centring"
         suffix = fileinfo["suffix"]
 
-        # 避免同一样品重复跑或跨任务撞上旧 CBF（防止 SimpleDozor 误读残留文件）
+        # 避免同一样品重复跑或跨任务撞上旧 CBF（防止 SimpleDozor / EDNA2 误读残留文件）
         check_dirs = [fileinfo["directory"]]
         if "RAW_DATA" in fileinfo["directory"]:
             proposal_user = f"{session.proposal_code}{session.proposal_number}"
@@ -785,13 +866,20 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         ):
             mesh_params.pop(key, None)
 
+        sample_ref = dict(
+            mesh_params.get("sample_reference")
+            or {"spacegroup": 0, "cell": "0,0,0,0,0,0", "blSampleId": -1}
+        )
+        sid = -1
         if sample_lims_id is not None:
             try:
-                sid = int(sample_lims_id)
-                if sid > 0:
-                    mesh_params.setdefault("sample_reference", {})["blSampleId"] = sid
+                parsed_sid = int(sample_lims_id)
+                if parsed_sid > 0:
+                    sid = parsed_sid
             except (TypeError, ValueError):
                 pass
+        sample_ref["blSampleId"] = sid
+        mesh_params["sample_reference"] = sample_ref
 
         res = mesh_params.get("resolution")
         if isinstance(res, (int, float)):
@@ -853,8 +941,20 @@ class BL19U1XrayCentring(AbstractXrayCentring):
             gevent.spawn(online_proc.run_processing, dozor_params)
 
         try:
+            # 开扫前隐藏前端网格（仅影响前端推送，不改动后端选中状态和扫描参数）
+            if grid is not None:
+                grid._force_hidden = True
+                if hasattr(sv, "emit"):
+                    sv.emit("shapesChanged")
+                gevent.sleep(0.1)
+
             collect_hwobj.do_collect(tag)
         finally:
+            # 扫描结束切回 Centring 后恢复显示，接着叠加 Dozor 热力图
+            if grid is not None:
+                grid._force_hidden = False
+                if hasattr(sv, "emit"):
+                    sv.emit("shapesChanged")
             # 防止 do_collect 异常退出导致 SimpleDozor 一直等待
             collect_hwobj._mesh_files_ready = True
 
@@ -898,3 +998,44 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         cx = left + (col + 0.5) * (cell_w / 1000.0) * px_per_mm_x
         cy = top + (row + 0.5) * (cell_h / 1000.0) * px_per_mm_y
         return cx, cy
+    
+    def _cell_index_to_motor_pos(self, grid, cell_idx):
+        """
+        直接由网格创建时记录的左上角电机坐标 (motor_positions) 正向推算目标格中心的 3D 电机坐标，
+        避免扫描后电机漂移或 screen_coord 未同步导致 get_centred_point_from_coord 跳偏。
+        """
+        diff = HWR.beamline.diffractometer
+        gd = grid.as_dict()
+        mpos = gd.get("motor_positions") or gd.get("motors")
+        if not mpos:
+            cx, cy = self._cell_index_to_screen_coord(grid, cell_idx)
+            return diff.get_centred_point_from_coord(cx, cy, return_by_names=True)
+
+        num_cols = int(gd.get("num_cols", 1) or 1)
+        cell_w = float(gd.get("cell_width", 0)) + float(gd.get("cell_h_space", 0))
+        cell_h = float(gd.get("cell_height", 0)) + float(gd.get("cell_v_space", 0))
+
+        idx0 = int(cell_idx) - 1
+        row = idx0 // num_cols
+        col_in_row = idx0 % num_cols
+        col = (num_cols - 1 - col_in_row) if (row % 2 == 1) else col_in_row
+
+        dx_mm = (col + 0.5) * (cell_w / 1000.0)
+        dy_mm = (row + 0.5) * (cell_h / 1000.0)
+
+        phi_deg = float(mpos.get("phi", diff.phiMotor.get_value()) or 0.0)
+        phi_rad = math.radians(phi_deg)
+        dir_y = getattr(getattr(diff, "centringPhiy", None), "direction", -1) or -1
+
+        phiy = float(mpos["phiy"]) + dir_y * dx_mm
+        phiz = float(mpos["phiz"])
+        sampx = float(mpos["sampx"]) + dy_mm * math.sin(phi_rad)
+        sampy = float(mpos["sampy"]) + dy_mm * math.cos(phi_rad)
+
+        return {
+            "phi": round(phi_deg, 2),
+            "phiz": round(phiz, 4),
+            "phiy": round(phiy, 4),
+            "sampx": round(sampx, 4),
+            "sampy": round(sampy, 4),
+        }

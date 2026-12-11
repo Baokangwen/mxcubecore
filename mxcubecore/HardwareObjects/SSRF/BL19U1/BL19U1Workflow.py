@@ -195,12 +195,15 @@ class BL19U1Workflow(HardwareObject):
                 )
                 return
 
-            # 自动模式下，从刚生成的 2D 网格读取其初始正视角度 init_phi
+            # 自动模式下，从最新生成的 2D 网格读取其初始正视角度 init_phi
             if init_phi is None:
                 grids = HWR.beamline.sample_view.get_grids()
-                for g in grids:
+                for g in reversed(grids):
                     gd = g.as_dict()
-                    if gd.get("label") == "XrayCentring_2D":
+                    if (
+                        gd.get("label") == "XrayCentring_2D"
+                        or gd.get("name") == "XrayCentring_2D"
+                    ):
                         init_phi = (gd.get("motor_positions") or {}).get("phi")
                         break
 
@@ -213,7 +216,7 @@ class BL19U1Workflow(HardwareObject):
                 f"[{tag}] 2/2 三维定心完成，开始 360° OSC 数据收集: {motor_pos}"
             )
 
-            # 2. 构造干净的 OSC 采集参数
+            # 2. 构造干净的 OSC 采集参数（彻底清掉 Mesh 残留字段）
             collect_hwobj = HWR.beamline.collect
             old_params = collect_hwobj.current_dc_parameters or {}
             dc_params = dict(old_params)
@@ -228,31 +231,50 @@ class BL19U1Workflow(HardwareObject):
                 "flux",
                 "flux_end",
                 "status",
+                "mesh_range",
+                "step_h",
+                "step_v",
+                "grid_step_x",
+                "grid_step_y",
+                "xds_dir",
+                "auto_dir",
             ):
                 dc_params.pop(key, None)
 
             if hasattr(HWR.beamline.xray_centring, "_ensure_base_dc_params"):
                 HWR.beamline.xray_centring._ensure_base_dc_params(dc_params)
 
+            # 明确设置或复位 blSampleId，防止跨针串 ISPyB 样品记录
+            sample_ref = dict(
+                dc_params.get("sample_reference")
+                or {"spacegroup": 0, "cell": "0,0,0,0,0,0", "blSampleId": -1}
+            )
             if sample_lims_id is not None and sample_lims_id > 0:
-                dc_params.setdefault("sample_reference", {})[
-                    "blSampleId"
-                ] = sample_lims_id
+                sample_ref["blSampleId"] = sample_lims_id
+            else:
+                sample_ref["blSampleId"] = -1
+            dc_params["sample_reference"] = sample_ref
 
             res = dc_params.get("resolution")
             if isinstance(res, (int, float)):
                 dc_params["resolution"] = {"upper": round(float(res), 2)}
 
-            # 在 1D 线扫的 run_number 基础上再 +1，确保不覆盖 2D/1D 文件
-            fileinfo = dict(dc_params.get("fileinfo") or {})
-            new_run = int(fileinfo.get("run_number", 1)) + 1
-            prefix = fileinfo.get("prefix", "mesh_osc")
-            suffix = fileinfo.get("suffix") or "cbf"
-            fileinfo["suffix"] = suffix
-            fileinfo["run_number"] = new_run
-            fileinfo["template"] = f"{prefix}_{new_run}_%004d.{suffix}"
-            fileinfo.pop("filename", None)
-            dc_params["fileinfo"] = fileinfo
+            # 复用 _ensure_fileinfo 自动步进 run_number 并避让 /ramdisk 已有文件
+            if hasattr(HWR.beamline.xray_centring, "_ensure_fileinfo"):
+                dc_params["fileinfo"] = HWR.beamline.xray_centring._ensure_fileinfo(
+                    dc_params.get("fileinfo"), increment_run=True
+                )
+            else:
+                fileinfo = dict(dc_params.get("fileinfo") or {})
+                new_run = int(fileinfo.get("run_number", 1)) + 1
+                prefix = fileinfo.get("prefix", "mesh_osc")
+                suffix = fileinfo.get("suffix") or "cbf"
+                fileinfo["suffix"] = suffix
+                fileinfo["run_number"] = new_run
+                fileinfo["template"] = f"{prefix}_{new_run}_%004d.{suffix}"
+                fileinfo.pop("filename", None)
+                dc_params["fileinfo"] = fileinfo
+
             dc_params["take_snapshots"] = 1
             dc_params["experiment_type"] = "OSC"
             dc_params["processing_online"] = None
