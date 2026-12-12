@@ -30,7 +30,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         self.default_1d_rows = 5
         self.exposure_time = 0.1
         self.mesh_transmission = 10.0
-        self.target_phiz = 0.059
+        self.target_phiz = None
 
     def init(self):
         super().init()
@@ -45,6 +45,11 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         self.mesh_transmission = (
             float(self.mesh_transmission)
             if self.mesh_transmission is not None
+            else None
+        )
+        self.target_phiz = (
+            float(self.target_phiz)
+            if self.target_phiz is not None
             else None
         )
 
@@ -611,6 +616,9 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         mpos_center = diff.get_centred_point_from_coord(
             center_x, center_y, return_by_names=True
         )
+        if self.target_phiz is not None:
+            mpos_top_left["phiz"] = round(self.target_phiz, 4)
+            mpos_center["phiz"] = round(self.target_phiz, 4)
         beam_x, beam_y = HWR.beamline.beam.get_beam_position_on_screen()
         beam_info = HWR.beamline.beam.get_beam_info() or {}
         grid = sv.add_shape_from_mpos([mpos_top_left, mpos_center], (left, top), "G")
