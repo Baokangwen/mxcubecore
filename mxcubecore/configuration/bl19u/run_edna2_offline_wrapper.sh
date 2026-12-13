@@ -43,7 +43,7 @@ elif [ "$WORKFLOW_TYPE" == "OSC" ] || [ "$WORKFLOW_TYPE" == "Helical" ]; then
 
         nohup python /opt/edna2/edna2_run_script/run_autoproc_pipeline.py "$SHARED_JSON" >> /tmp/autoproc_${JOB_NAME}.log 2>&1 &
 
-        nohup python /opt/edna2/edna2_run_script/run_fastdp_pipeline.py "$SHARED_JSON" >> /tmp/fastdp_${JOB_NAME}.log 2>run_autoproc_pipeline.py "$SHARED_JSON" >> /tmp/autoproc_${JOB_NAME}.log 2>&1 &1 &
+        nohup python -u /opt/edna2/edna2_run_script/run_fastdp_pipeline.py "$SHARED_JSON" >> /tmp/fastdp_${JOB_NAME}.log 2>&1 &
 EOF
 
 else
