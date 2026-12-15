@@ -36,7 +36,7 @@ _objects:
     - beam: beam_info.xml
     - transmission: bl19u/transmission.xml
     # - transmission: transmission.xml
-    - flux: flux.xml
+    
     - cryo: cryo.xml
     - energy: bl19u/energy.xml
 #    - energy: energy.xml
@@ -54,9 +54,8 @@ _objects:
 #    - sample_changer: sc_mockup.xml
 #    - sample_changer_maintenance: sc_maint_mockup.xml
     - plate_manipulator: bl19u/plate_manipulator.xml
-    #- diffractometer: minidiff.xml # mockup use
-    #- diffractometer: bl19u/md2.xml
     - diffractometer: bl19u/udiff.xml # true use
+    - flux: bl19u/flux.xml
     - bzoom: bl19u/udiff/bzoom_video.xml
     - lims: lims_ssrf.xml
     - sample_view: bl19u/sample_view.xml

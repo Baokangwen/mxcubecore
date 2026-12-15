@@ -1,0 +1,24 @@
+<object class="mxcubecore.HardwareObjects.SSRF.BL19U1.BL19U1PhotonFlux">
+  <username>Photon flux</username>
+  <channel type="epics" name="beamFlux">19U:CARD1:I0:CURRENT.B</channel>
+  <object role="aperture" href="/bl19u/aperture"/>
+
+  <!-- 无光时的暗底电压 (V)，根据你刚才 caget 实测 0.0279 ~ 0.0303 取 0.030 -->
+  <dark_offset>0.030</dark_offset>
+  <!-- 判定无光的噪声死区阈值 (V)：净电压 <= 0.015V 时认为前端无光，Flux 归零 -->
+  <deadband>0.015</deadband>
+
+  <!-- 电流放大器增益 (V/A)，默认按 1e6 (即 1V = 1uA)，明天现场核对放大器档位后修改 -->
+  <amplifier_gain>1e6</amplifier_gain>
+
+  <!-- 常压氮气 (N2) 电离室参数：收集极有效长度 (cm)，明天核对实际长度 -->
+  <chamber_length_cm>10.0</chamber_length_cm>
+  <w_gas_ev>34.8</w_gas_ev>
+  <gas_density_g_cm3>0.001165</gas_density_g_cm3>
+
+  <!-- 全局标定微调系数（若后续用样品位标准 PIN 二极管实测校准，直接改这个比例即可） -->
+  <calibration_scale>1.0</calibration_scale>
+
+  <!-- MD2 各光阑孔径 (um) 对应的样品位光斑透过比例（对应 Aperture.py 的 [5, 20, 50, 100, 150]） -->
+  <aperture_factors>{"5": 0.002, "20": 0.03, "50": 0.17, "100": 0.52, "150": 0.80}</aperture_factors>
+</object>
