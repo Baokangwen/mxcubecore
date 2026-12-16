@@ -210,6 +210,9 @@ class BL19U1Workflow(HardwareObject):
             motor_pos = dict(motor_pos)
             if init_phi is not None:
                 motor_pos["phi"] = init_phi
+            if hasattr(HWR.beamline.xray_centring, "_move_motors_and_confirm"):
+                HWR.beamline.xray_centring._move_motors_and_confirm(motor_pos)
+            elif init_phi is not None:
                 diff.move_sync_motors({"phi": init_phi}, wait=True)
 
             self.user_log.info(
@@ -303,7 +306,12 @@ class BL19U1Workflow(HardwareObject):
 
             if not self._abort_flag and init_phi is not None:
                 try:
-                    diff.move_sync_motors({"phi": init_phi}, wait=True)
+                    if hasattr(HWR.beamline.xray_centring, "_move_motors_and_confirm"):
+                        HWR.beamline.xray_centring._move_motors_and_confirm(
+                            {"phi": init_phi}
+                        )
+                    else:
+                        diff.move_sync_motors({"phi": init_phi}, wait=True)
                 except Exception as ex:
                     self.log.warning(f"[{tag}] 结束后复位 phi 失败: {ex}")
 

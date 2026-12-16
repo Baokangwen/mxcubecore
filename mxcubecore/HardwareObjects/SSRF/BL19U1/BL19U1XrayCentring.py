@@ -136,45 +136,34 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                         f"[XrayCentring] MD2 光学定心异常，继续尝试 lucid3 定位: {ex}"
                     )
                     
-            # --- Step 0.5: 显式对齐 phiz 旋转主轴基准（必须在 lucid3 抓图建框前完成） ---
-            if grid_2d is None and self.target_phiz is not None:
+            # --- Step 0.5: 显式对齐或校验 phiz 旋转主轴基准 ---
+            if self.target_phiz is not None:
                 try:
-                    phiz_motor = getattr(diff, "phizMotor", None) or getattr(
-                        diff, "centringPhiz", None
-                    )
-                    if phiz_motor is not None:
-                        curr_phiz = phiz_motor.get_value()
-                    else:
-                        curr_phiz = (diff.get_positions() or {}).get("phiz")
-
-                    if (
-                        curr_phiz is None
-                        or abs(float(curr_phiz) - self.target_phiz) > 0.002
+                    curr_phiz = self._read_live_motor_positions().get("phiz")
+                    if grid_2d is None:
+                        if (
+                            curr_phiz is None
+                            or abs(float(curr_phiz) - self.target_phiz) > 0.002
+                        ):
+                            self.user_log.info(
+                                f"[XrayCentring] 对齐 phiz 基准: {curr_phiz} -> {self.target_phiz:.4f} mm"
+                            )
+                            self._move_motors_and_confirm({"phiz": self.target_phiz})
+                            after_phiz = self._read_live_motor_positions().get("phiz")
+                            self.user_log.info(
+                                f"[XrayCentring] phiz 基准对齐完成，当前回读: {after_phiz}"
+                            )
+                    elif (
+                        curr_phiz is not None
+                        and abs(float(curr_phiz) - self.target_phiz) > 0.005
                     ):
-                        self.user_log.info(
-                            f"[XrayCentring] 对齐 phiz 基准: {curr_phiz} -> {self.target_phiz:.4f} mm"
-                        )
-                        if phiz_motor is not None and hasattr(phiz_motor, "set_value"):
-                            phiz_motor.set_value(self.target_phiz)
-                            if hasattr(diff, "_wait_ready"):
-                                diff._wait_ready(30000)
-                            elif hasattr(diff, "wait_ready"):
-                                diff.wait_ready()
-                        else:
-                            diff.move_sync_motors({"phiz": self.target_phiz}, wait=True)
-                        gevent.sleep(0.3)
-
-                        after_phiz = (
-                            phiz_motor.get_value()
-                            if phiz_motor is not None
-                            else (diff.get_positions() or {}).get("phiz")
-                        )
-                        self.user_log.info(
-                            f"[XrayCentring] phiz 基准对齐完成，当前回读: {after_phiz}"
+                        self.user_log.warning(
+                            f"[XrayCentring] 当前手动网格 phiz={curr_phiz:.4f} 与旋转主轴基准 "
+                            f"target_phiz={self.target_phiz:.4f} 偏差较大，360° OSC 可能产生偏心甩尾！"
                         )
                 except Exception as ex:
                     self.log.warning(
-                        f"[XrayCentring] 对齐 phiz 基准异常（继续执行）: {ex}"
+                        f"[XrayCentring] 对齐/校验 phiz 基准异常（继续执行）: {ex}"
                     )
 
             # --- Step 1: 准备 2D 网格并执行 0° 2D Mesh 扫描 ---
@@ -215,22 +204,24 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 )
                 return None
 
-            # --- Step 2: 移动到 2D 最高分点 ---
+            # --- Step 2: 移动到 2D 最高分点并确认物理到位 ---
             cx_2d, cy_2d = self._cell_index_to_screen_coord(grid_2d, best_2d)
             pos_2d = self._calc_2d_weighted_motor_pos(grid_2d, best_2d)
             self.user_log.info(
-                f"[XrayCentring] 2/5 锁定 2D 最佳点 Cell={best_2d} (Score={score_2d:.1f})，移动到位..."
+                f"[XrayCentring] 2/5 锁定 2D 最佳点 Cell={best_2d} (Score={score_2d:.1f})，移动到位: {pos_2d}"
             )
-            diff.move_sync_motors(pos_2d, wait=True)
+            self._move_motors_and_confirm(pos_2d)
 
-            # --- Step 3: Phi 旋转 +90° ---
-            curr_phi = diff.phiMotor.get_value()
-            target_phi = curr_phi + 90.0
+            # --- Step 3: Phi 旋转 +90° 并确认物理到位 ---
+            curr_phi = float(
+                pos_2d.get("phi", self._read_live_motor_positions().get("phi", 0.0))
+                or 0.0
+            )
+            target_phi = self._compute_orthogonal_phi(curr_phi)
             self.user_log.info(
                 f"[XrayCentring] 3/5 旋转 phi: {curr_phi:.2f}° -> {target_phi:.2f}°"
             )
-            diff.phiMotor.set_value(target_phi)
-            diff.wait_ready()
+            self._move_motors_and_confirm({"phi": target_phi})
 
             # --- Step 4: 创建 1D 竖直网格并执行 90° 线扫描 ---
             gd_2d = grid_2d.as_dict()
@@ -241,11 +232,18 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 gd_2d.get("cell_height", self.default_cell_height)
                 or self.default_cell_height
             )
-            num_rows_1d = int(
+            num_cols_2d = int(
+                gd_2d.get("num_cols", self.default_2d_cols) or self.default_2d_cols
+            )
+            num_rows_2d = int(
                 gd_2d.get("num_rows", self.default_1d_rows) or self.default_1d_rows
             )
+            # 旋转 90° 后景深偏心会翻转到竖直方向，至少覆盖 2D 最大跨度以防甩出 1D 窗口
+            num_rows_1d = max(self.default_1d_rows, num_rows_2d, num_cols_2d)
 
             beam_x, beam_y = HWR.beamline.beam.get_beam_position_on_screen()
+            base_mpos_1d = dict(pos_2d)
+            base_mpos_1d["phi"] = round(target_phi, 2)
             self.user_log.info(
                 f"[XrayCentring] 4/5 创建 1D 竖直网格 (1x{num_rows_1d}, 步长 {cell_w:.1f}x{cell_h:.1f}um) 并启动线扫描..."
             )
@@ -257,6 +255,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 cell_w=cell_w,
                 cell_h=cell_h,
                 label="XrayCentring_1D",
+                base_mpos=base_mpos_1d,
             )
             self._trigger_mesh_scan(
                 grid_1d,
@@ -272,15 +271,15 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 self.user_log.warning(
                     "[XrayCentring] 1D 线扫未检测到有效衍射，移回 2D 中心位置。"
                 )
-                diff.move_sync_motors(pos_2d, wait=True)
+                self._move_motors_and_confirm(pos_2d)
                 return pos_2d
 
             # --- Step 5: 移动到最终 3D 中心并保存 ---
-            pos_3d = self._calc_1d_weighted_motor_pos(grid_1d, best_1d)
+            pos_3d = self._calc_1d_weighted_motor_pos(grid_1d, best_1d, pos_2d=pos_2d)
             self.user_log.info(
                 f"[XrayCentring] 5/5 锁定 1D 最佳点 Cell={best_1d} (Score={score_1d:.1f})，移动到最终 3D 中心..."
             )
-            diff.move_sync_motors(pos_3d, wait=True)
+            self._move_motors_and_confirm(pos_3d)
 
             if hasattr(HWR.beamline.sample_view, "add_shape_from_mpos"):
                 bx, by = HWR.beamline.beam.get_beam_position_on_screen()
@@ -306,7 +305,141 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 except Exception as ex:
                     self.log.warning(f"[XrayCentring] 恢复原始透过率失败: {ex}")
 
-    # ==================== 光斑、lucid3 与网格辅助方法 ====================
+    # ==================== 电机同步、光斑、lucid3 与网格辅助方法 ====================
+
+    def _read_live_motor_positions(self):
+        """直读 MD2 各底层电机当前回读值，规避缓存延迟"""
+        diff = HWR.beamline.diffractometer
+        pos = dict(diff.get_positions() or {})
+        motor_map = {
+            "phi": getattr(diff, "phiMotor", None),
+            "phiz": getattr(diff, "phizMotor", None),
+            "phiy": getattr(diff, "phiyMotor", None),
+            "sampx": getattr(diff, "sampleXMotor", None),
+            "sampy": getattr(diff, "sampleYMotor", None),
+        }
+        for name, motor in motor_map.items():
+            if motor is not None and hasattr(motor, "get_value"):
+                try:
+                    val = motor.get_value()
+                    if val is not None:
+                        pos[name] = float(val)
+                except Exception:
+                    pass
+        return pos
+
+    def _compute_orthogonal_phi(self, base_phi):
+        """计算 +90° 正交角度；若超出 phiMotor 软限位则自动回绕或反向 -90°"""
+        diff = HWR.beamline.diffractometer
+        target_phi = float(base_phi) + 90.0
+        phi_motor = getattr(diff, "phiMotor", None)
+        if phi_motor is not None and hasattr(phi_motor, "get_limits"):
+            try:
+                lims = phi_motor.get_limits()
+                if (
+                    lims
+                    and len(lims) >= 2
+                    and lims[0] is not None
+                    and lims[1] is not None
+                ):
+                    low_lim, high_lim = float(lims[0]), float(lims[1])
+                    if low_lim < high_lim and target_phi > high_lim:
+                        if target_phi - 360.0 >= low_lim:
+                            target_phi -= 360.0
+                        elif float(base_phi) - 90.0 >= low_lim:
+                            target_phi = float(base_phi) - 90.0
+            except Exception:
+                pass
+        return target_phi
+
+    def _move_motors_and_confirm(
+        self, target_dict, tol_mm=0.005, tol_deg=0.2, timeout=30.0
+    ):
+        """
+        驱动电机并轮询编码器实际到位：
+        解决 MD2 Exporter 异步下发指令后 State 尚未刷成 Moving 时 wait_ready() 提前放行的问题。
+        """
+        import time
+
+        diff = HWR.beamline.diffractometer
+        clean_targets = {
+            k: float(v) for k, v in (target_dict or {}).items() if v is not None
+        }
+        if not clean_targets:
+            return
+
+        if (
+            set(clean_targets.keys()) == {"phi"}
+            and getattr(diff, "phiMotor", None) is not None
+        ):
+            diff.phiMotor.set_value(clean_targets["phi"])
+        else:
+            diff.move_sync_motors(clean_targets, wait=True)
+
+        gevent.sleep(0.25)
+        if hasattr(diff, "_wait_ready"):
+            diff._wait_ready(int(timeout))
+        elif hasattr(diff, "wait_ready"):
+            diff.wait_ready()
+
+        deadline = time.time() + float(timeout)
+        retried_phi = False
+        while True:
+            live_pos = self._read_live_motor_positions()
+            all_settled = True
+            for k, target_val in clean_targets.items():
+                curr_val = live_pos.get(k)
+                if curr_val is None:
+                    continue
+                if k == "phi":
+                    err = abs((float(curr_val) - target_val + 180.0) % 360.0 - 180.0)
+                    if err > tol_deg:
+                        all_settled = False
+                        if (
+                            not retried_phi
+                            and getattr(diff, "phiMotor", None) is not None
+                            and (
+                                not hasattr(diff, "get_state")
+                                or diff.get_state() == "Ready"
+                            )
+                        ):
+                            retried_phi = True
+                            diff.phiMotor.set_value(target_val)
+                else:
+                    if abs(float(curr_val) - target_val) > tol_mm:
+                        all_settled = False
+
+            state_ok = (not hasattr(diff, "get_state")) or (
+                diff.get_state() == "Ready"
+            )
+            if all_settled and state_ok:
+                break
+            if time.time() >= deadline:
+                self.log.warning(
+                    f"[XrayCentring] 电机到位确认超时: target={clean_targets}, live={live_pos}"
+                )
+                break
+            gevent.sleep(0.15)
+
+    def _get_screen_pixels_per_mm(self):
+        """统一读取 MD2.getCalibrationData 屏幕比例尺，避免与 get_pixels_per_mm 产生 2 倍偏差"""
+        diff = HWR.beamline.diffractometer
+        if hasattr(diff, "getCalibrationData"):
+            try:
+                zoom_val = (
+                    diff.zoomMotor.get_value()
+                    if getattr(diff, "zoomMotor", None) is not None
+                    else None
+                )
+                ppm_x, ppm_y = diff.getCalibrationData(zoom_val)
+                if ppm_x and ppm_y:
+                    return float(ppm_x), float(ppm_y)
+            except Exception as ex:
+                self.log.warning(
+                    f"[XrayCentring] getCalibrationData 失败，回退 get_pixels_per_mm: {ex}"
+                )
+        ppm_x, ppm_y = diff.get_pixels_per_mm()
+        return float(ppm_x), float(ppm_y)
 
     def _get_beam_cell_size_um(self):
         """实时读取 SSRFBeam.get_beam_size() (mm -> um) 作为网格步长；失败时回退默认值"""
@@ -572,8 +705,8 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 )
                 return fallback
 
-            # 5. 按 pixels_per_mm 和实时步长（um）动态计算行列数（加安全上下限）
-            ppm_x, ppm_y = HWR.beamline.diffractometer.get_pixels_per_mm()
+            # 5. 按与 SampleView 一致的屏幕比例尺和实时步长（um）动态计算行列数（加安全上下限）
+            ppm_x, ppm_y = self._get_screen_pixels_per_mm()
             bw_um = (bw_px / float(ppm_x)) * 1000.0
             bh_um = (bh_px / float(ppm_y)) * 1000.0
 
@@ -593,58 +726,98 @@ class BL19U1XrayCentring(AbstractXrayCentring):
             return fallback
 
     def _create_grid(
-        self, center_x, center_y, num_cols, num_rows, cell_w, cell_h, label
+        self,
+        center_x,
+        center_y,
+        num_cols,
+        num_rows,
+        cell_w,
+        cell_h,
+        label,
+        base_mpos=None,
     ):
         """
         在 sample_view 中按中心像素坐标创建 Grid 并唯一选中：
+- 统一使用 _get_screen_pixels_per_mm()，与 MD2.get_centred_point_from_coord 比例尺严格一致
+- 支持显式传入 base_mpos（光束中心基准电机坐标），避免电机异步延迟导致 1D 网格角度/起点跑偏
 - 按 BL19U1Collect 约定，cp_list[0] 存左上角点 (left, top) 的电机坐标
-- 使用 sv.add_shape_from_mpos 正确实例化 Grid，避免 Grid() 缺参报错
         """
         diff = HWR.beamline.diffractometer
         sv = HWR.beamline.sample_view
 
-        px_per_mm_x, px_per_mm_y = diff.get_pixels_per_mm()
-        w_px = (num_cols * cell_w / 1000.0) * px_per_mm_x
-        h_px = (num_rows * cell_h / 1000.0) * px_per_mm_y
+        px_per_mm_x, px_per_mm_y = self._get_screen_pixels_per_mm()
+        w_mm = num_cols * cell_w / 1000.0
+        h_mm = num_rows * cell_h / 1000.0
+        w_px = w_mm * px_per_mm_x
+        h_px = h_mm * px_per_mm_y
 
         left = center_x - w_px / 2.0
         top = center_y - h_px / 2.0
+        beam_x, beam_y = HWR.beamline.beam.get_beam_position_on_screen()
 
-        # 计算左上角点 (left, top) 及中心点电机坐标，与前端 update_shapes 保持一致
-        mpos_top_left = diff.get_centred_point_from_coord(
-            left, top, return_by_names=True
-        )
-        mpos_center = diff.get_centred_point_from_coord(
-            center_x, center_y, return_by_names=True
-        )
+        if base_mpos is not None:
+            dx_center = (center_x - beam_x) / px_per_mm_x
+            dy_center = (center_y - beam_y) / px_per_mm_y
+            dx_tl = dx_center - 0.5 * w_mm
+            dy_tl = dy_center - 0.5 * h_mm
+
+            phi_deg = float(base_mpos.get("phi", diff.phiMotor.get_value()) or 0.0)
+            phi_rad = math.radians(phi_deg)
+            dir_y = getattr(getattr(diff, "centringPhiy", None), "direction", -1) or -1
+            base_phiz = float(base_mpos["phiz"])
+            base_phiy = float(base_mpos["phiy"])
+            base_sampx = float(base_mpos["sampx"])
+            base_sampy = float(base_mpos["sampy"])
+
+            mpos_center = {
+                "phi": round(phi_deg, 2),
+                "phiz": round(base_phiz, 4),
+                "phiy": round(base_phiy + dir_y * dx_center, 4),
+                "sampx": round(base_sampx + dy_center * math.sin(phi_rad), 4),
+                "sampy": round(base_sampy + dy_center * math.cos(phi_rad), 4),
+            }
+            mpos_top_left = {
+                "phi": round(phi_deg, 2),
+                "phiz": round(base_phiz, 4),
+                "phiy": round(base_phiy + dir_y * dx_tl, 4),
+                "sampx": round(base_sampx + dy_tl * math.sin(phi_rad), 4),
+                "sampy": round(base_sampy + dy_tl * math.cos(phi_rad), 4),
+            }
+        else:
+            # 计算左上角点 (left, top) 及中心点电机坐标，与前端 update_shapes 保持一致
+            mpos_top_left = diff.get_centred_point_from_coord(
+                left, top, return_by_names=True
+            )
+            mpos_center = diff.get_centred_point_from_coord(
+                center_x, center_y, return_by_names=True
+            )
         if self.target_phiz is not None:
             mpos_top_left["phiz"] = round(self.target_phiz, 4)
             mpos_center["phiz"] = round(self.target_phiz, 4)
-        beam_x, beam_y = HWR.beamline.beam.get_beam_position_on_screen()
         beam_info = HWR.beamline.beam.get_beam_info() or {}
         grid = sv.add_shape_from_mpos([mpos_top_left, mpos_center], (left, top), "G")
-        grid.update_from_dict(
-            {
-                "screen_coord": [left, top],
-                "num_cols": int(num_cols),
-                "num_rows": int(num_rows),
-                "cell_width": float(cell_w),
-                "cell_height": float(cell_h),
-                "cell_h_space": 0.0,
-                "cell_v_space": 0.0,
-                "width": float(w_px),
-                "height": float(h_px),
-                "pixels_per_mm": [px_per_mm_x, px_per_mm_y],
-                "beam_pos": [beam_x, beam_y],
-                "beam_width": float(beam_info.get("size_x", 0.05) or 0.05),
-                "beam_height": float(beam_info.get("size_y", 0.05) or 0.05),
-                "cell_count_fun": "zig-zag",
-                "state": "SAVED",
-                "selected": True,
-                "name": label,
-                "label": label,
-            }
-        )
+        grid_props = {
+            "screen_coord": [left, top],
+            "num_cols": int(num_cols),
+            "num_rows": int(num_rows),
+            "cell_width": float(cell_w),
+            "cell_height": float(cell_h),
+            "cell_h_space": 0.0,
+            "cell_v_space": 0.0,
+            "width": float(w_px),
+            "height": float(h_px),
+            "pixels_per_mm": [px_per_mm_x, px_per_mm_y],
+            "beam_pos": [beam_x, beam_y],
+            "beam_width": float(beam_info.get("size_x", 0.05) or 0.05),
+            "beam_height": float(beam_info.get("size_y", 0.05) or 0.05),
+            "cell_count_fun": "zig-zag",
+            "state": "SAVED",
+            "selected": True,
+            "label": label,
+        }
+        if getattr(grid, "id", None) is not None:
+            grid_props["name"] = label
+        grid.update_from_dict(grid_props)
 
         # 取消旧形状选中，确保当前网格成为 selected_shapes[0]
         if hasattr(sv, "de_select_all"):
@@ -1048,6 +1221,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 vert_range=vert_range,
                 start_phi=start_phi,
             )
+            dozor_params["grid"] = grid
             gevent.spawn(online_proc.run_processing, dozor_params)
 
         try:
@@ -1105,7 +1279,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         is_zigzag = gd.get("cell_count_fun", "zig-zag") == "zig-zag"
         col = (num_cols - 1 - col_in_row) if (is_zigzag and row % 2 == 1) else col_in_row
 
-        px_per_mm_x, px_per_mm_y = HWR.beamline.diffractometer.get_pixels_per_mm()
+        px_per_mm_x, px_per_mm_y = self._get_screen_pixels_per_mm()
         cx = left + (col + 0.5) * (cell_w / 1000.0) * px_per_mm_x
         cy = top + (row + 0.5) * (cell_h / 1000.0) * px_per_mm_y
         return cx, cy
@@ -1152,28 +1326,38 @@ class BL19U1XrayCentring(AbstractXrayCentring):
             "sampy": round(sampy, 4),
         }
     
-    def _calc_1d_weighted_motor_pos(self, grid_1d, fallback_cell):
-        """用 1D 热力图得分加权质心计算亚格精度 3D 电机坐标"""
+    def _calc_1d_weighted_motor_pos(self, grid_1d, best_cell, pos_2d=None):
+        """以 1D 最高分格为中心取上下相邻 3 格做得分加权质心，并保留 2D 已定准的 phiy"""
         diff = HWR.beamline.diffractometer
         gd = grid_1d.as_dict()
         mpos = gd.get("motor_positions") or gd.get("motors")
         if not mpos:
-            return self._cell_index_to_motor_pos(grid_1d, fallback_cell)
+            res = self._cell_index_to_motor_pos(grid_1d, best_cell)
+            if pos_2d and pos_2d.get("phiy") is not None:
+                res["phiy"] = round(float(pos_2d["phiy"]), 4)
+            return res
 
+        best_r = int(best_cell) - 1
         result = getattr(grid_1d, "result", None) or {}
         heatmap = result.get("heatmap", result) if isinstance(result, dict) else {}
         w_sum, r_sum = 0.0, 0.0
         for cell_key, val in heatmap.items():
             try:
                 score = float(val[0]) if isinstance(val, (list, tuple)) else float(val)
-                if score > 0:
+                if score <= 0:
+                    continue
+                r = int(cell_key) - 1
+                if abs(r - best_r) <= 1:
                     w_sum += score
-                    r_sum += score * (int(cell_key) - 1)
+                    r_sum += score * r
             except Exception:
                 continue
 
         if w_sum <= 0:
-            return self._cell_index_to_motor_pos(grid_1d, fallback_cell)
+            res = self._cell_index_to_motor_pos(grid_1d, best_cell)
+            if pos_2d and pos_2d.get("phiy") is not None:
+                res["phiy"] = round(float(pos_2d["phiy"]), 4)
+            return res
 
         row_f = r_sum / w_sum
         cell_w = float(gd.get("cell_width", 0)) + float(gd.get("cell_h_space", 0))
@@ -1185,10 +1369,15 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         phi_rad = math.radians(phi_deg)
         dir_y = getattr(getattr(diff, "centringPhiy", None), "direction", -1) or -1
 
+        if pos_2d and pos_2d.get("phiy") is not None:
+            final_phiy = round(float(pos_2d["phiy"]), 4)
+        else:
+            final_phiy = round(float(mpos["phiy"]) + dir_y * dx_mm, 4)
+
         return {
             "phi": round(phi_deg, 2),
             "phiz": round(float(mpos["phiz"]), 4),
-            "phiy": round(float(mpos["phiy"]) + dir_y * dx_mm, 4),
+            "phiy": final_phiy,
             "sampx": round(float(mpos["sampx"]) + dy_mm * math.sin(phi_rad), 4),
             "sampy": round(float(mpos["sampy"]) + dy_mm * math.cos(phi_rad), 4),
         }

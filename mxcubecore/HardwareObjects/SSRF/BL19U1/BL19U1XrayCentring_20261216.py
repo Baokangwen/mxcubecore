@@ -739,6 +739,13 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 return prefix[: -len(sfx)]
         return prefix
 
+    @staticmethod
+    def _sanitize_pilatus_path(path_str):
+        """Pilatus camserver 禁止路径/文件名含冒号或空格，统一清洗避免 illegal file name"""
+        if not path_str:
+            return path_str
+        return str(path_str).replace(":", "-").replace(" ", "_")
+
     def _ensure_fileinfo(
         self,
         existing_fileinfo,
@@ -768,6 +775,11 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         if not fileinfo.get("directory"):
             fileinfo["directory"] = session.get_image_directory()
 
+        # 清洗目录中的非法字符（如 Sample-23:01 -> Sample-23-01），避免 Pilatus 报 illegal file name
+        for path_key in ("directory", "process_directory", "archive_directory"):
+            if fileinfo.get(path_key):
+                fileinfo[path_key] = self._sanitize_pilatus_path(fileinfo[path_key])
+
         # 始终从样品根目录平级拆分 subdir，防止 mesh_2d/mesh_1d/osc 嵌套
         if subdir:
             base_dir = self._strip_auto_subdir(fileinfo["directory"])
@@ -787,7 +799,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
             if not (override_fileinfo and override_fileinfo.get("process_directory")):
                 fileinfo.pop("process_directory", None)
 
-        raw_prefix = fileinfo.get("prefix") or "xray_centring"
+        raw_prefix = self._sanitize_pilatus_path(fileinfo.get("prefix") or "xray_centring")
         base_prefix = self._strip_auto_prefix_suffix(raw_prefix)
         prefix = f"{base_prefix}{prefix_suffix}" if prefix_suffix else base_prefix
         prefix_changed = bool(prefix != orig_prefix)
@@ -820,26 +832,30 @@ class BL19U1XrayCentring(AbstractXrayCentring):
             run_num += 1
         suffix = fileinfo["suffix"]
 
-        # 避免同一样品重复跑或跨任务撞上旧 CBF（防止 SimpleDozor / EDNA2 误读残留文件）
-        check_dirs = [fileinfo["directory"]]
-        if "RAW_DATA" in fileinfo["directory"]:
-            proposal_user = f"{session.proposal_code}{session.proposal_number}"
-            sub_dir = (
-                fileinfo["directory"].split("RAW_DATA")[1].replace("//", "/").lstrip("/")
-            )
-            ram_dir = (
-                os.path.normpath(os.path.join("/ramdisk", sub_dir))
-                if sub_dir.startswith(proposal_user)
-                else os.path.normpath(os.path.join("/ramdisk", proposal_user, sub_dir))
-            )
-            check_dirs.append(ram_dir)
+        # 避免开扫前 stat 不存在的 /ramdisk 路径触发 NFS 30s 负缓存：
+        # 仅通过内存计数与已存在的 process_directory 记录步进 run_number，绝不提前碰 Pilatus 写盘目录
+        used_runs = getattr(self, "_used_run_numbers", None)
+        if used_runs is None:
+            used_runs = {}
+            self._used_run_numbers = used_runs
+        run_key = (fileinfo["directory"], prefix)
+        if run_key in used_runs and run_num <= used_runs[run_key]:
+            run_num = used_runs[run_key] + 1
 
-        while any(
-            os.path.exists(os.path.join(d, f"{prefix}_{run_num}_10001.{suffix}"))
-            or os.path.exists(os.path.join(d, f"{prefix}_{run_num}_0001.{suffix}"))
-            for d in check_dirs
-        ):
-            run_num += 1
+        proc_dir = fileinfo.get("process_directory")
+        if proc_dir and os.path.isdir(proc_dir):
+            try:
+                existing_proc = set(os.listdir(proc_dir))
+            except OSError:
+                existing_proc = set()
+            while any(
+                (name.startswith("offline_input_") and f"_{prefix}_{run_num}_" in name)
+                or name.startswith(f"xds_{prefix}_{run_num}_")
+                for name in existing_proc
+            ):
+                run_num += 1
+
+        used_runs[run_key] = run_num
 
         fileinfo["prefix"] = prefix
         fileinfo["run_number"] = run_num
@@ -1086,7 +1102,8 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         idx0 = cell_idx - 1
         row = idx0 // num_cols
         col_in_row = idx0 % num_cols
-        col = col_in_row
+        is_zigzag = gd.get("cell_count_fun", "zig-zag") == "zig-zag"
+        col = (num_cols - 1 - col_in_row) if (is_zigzag and row % 2 == 1) else col_in_row
 
         px_per_mm_x, px_per_mm_y = HWR.beamline.diffractometer.get_pixels_per_mm()
         cx = left + (col + 0.5) * (cell_w / 1000.0) * px_per_mm_x
@@ -1112,7 +1129,8 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         idx0 = int(cell_idx) - 1
         row = idx0 // num_cols
         col_in_row = idx0 % num_cols
-        col = col_in_row
+        is_zigzag = gd.get("cell_count_fun", "zig-zag") == "zig-zag"
+        col = (num_cols - 1 - col_in_row) if (is_zigzag and row % 2 == 1) else col_in_row
 
         dx_mm = (col + 0.5) * (cell_w / 1000.0)
         dy_mm = (row + 0.5) * (cell_h / 1000.0)
@@ -1184,8 +1202,13 @@ class BL19U1XrayCentring(AbstractXrayCentring):
           return self._cell_index_to_motor_pos(grid_2d, best_cell)
 
       num_cols = int(gd.get("num_cols", 1) or 1)
+      is_zigzag = gd.get("cell_count_fun", "zig-zag") == "zig-zag"
+
       best_idx0 = int(best_cell) - 1
-      best_r, best_c = best_idx0 // num_cols, best_idx0 % num_cols
+      best_r = best_idx0 // num_cols
+      best_c = best_idx0 % num_cols
+      if is_zigzag and (best_r % 2 == 1):
+          best_c = (num_cols - 1) - best_c
 
       result = getattr(grid_2d, "result", None) or {}
       heatmap = result.get("heatmap", result) if isinstance(result, dict) else {}
@@ -1196,14 +1219,16 @@ class BL19U1XrayCentring(AbstractXrayCentring):
               if score <= 0:
                   continue
               idx0 = int(cell_key) - 1
-              r, c = idx0 // num_cols, idx0 % num_cols
+              r = idx0 // num_cols
+              c = idx0 % num_cols
+              if is_zigzag and (r % 2 == 1):
+                  c = (num_cols - 1) - c
               if abs(r - best_r) <= 1 and abs(c - best_c) <= 1:
                   w_sum += score
                   r_sum += score * r
                   c_sum += score * c
           except Exception:
               continue
-
       if w_sum <= 0:
           return self._cell_index_to_motor_pos(grid_2d, best_cell)
 

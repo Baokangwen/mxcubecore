@@ -194,7 +194,8 @@ class SimpleDozor(AbstractOnlineProcessing):
             logging.getLogger("HWR").info(
                 "SimpleDozor: Input is DICTIONARY (Custom Scan)"
             )
-            self.params_dict = data_collection
+            self.params_dict = dict(data_collection)
+            self._raw_grid = self.params_dict.pop("grid", None)
             is_mesh = True
         else:
             logging.getLogger("HWR").info(
@@ -205,7 +206,11 @@ class SimpleDozor(AbstractOnlineProcessing):
                 # 1. 用临时代理包装 Grid，不污染原画布对象，同时补齐父类所需字段
                 raw_grid = getattr(self.data_collection, "grid", None)
                 if raw_grid is None:
-                    selected = HWR.beamline.sample_view.get_selected_shapes()
+                    selected = [
+                        s
+                        for s in HWR.beamline.sample_view.get_selected_shapes()
+                        if getattr(s, "t", None) == "G"
+                    ]
                     grids = HWR.beamline.sample_view.get_grids()
                     raw_grid = selected[0] if selected else (grids[-1] if grids else None)
 
@@ -636,7 +641,11 @@ class SimpleDozor(AbstractOnlineProcessing):
         try:
             grid = getattr(self, "_raw_grid", None)
             if grid is None:
-                selected = HWR.beamline.sample_view.get_selected_shapes()
+                selected = [
+                    s
+                    for s in HWR.beamline.sample_view.get_selected_shapes()
+                    if getattr(s, "t", None) == "G"
+                ]
                 grids = HWR.beamline.sample_view.get_grids()
                 grid = selected[0] if selected else (grids[-1] if grids else None)
             if grid is None:

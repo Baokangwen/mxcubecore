@@ -167,10 +167,15 @@ class MD2(Microdiff.Microdiff):
         # self.emit("phaseChanged", (current_phase))
         self.emit("phaseChanged", current_phase)
 
-    def update_scale(self):
-        pixelsPerMmY = self.x_calib.get_value()
-        pixelsPerMmZ = self.y_calib.get_value()
-        logging.getLogger("HWR").debug("CENTRING DEBUG !!!!!!! scale changed to %f" % pixelsPerMmY)
+    def update_scale(self, *args):
+        try:
+            x_val = self.x_calib.get_value()
+            y_val = self.y_calib.get_value()
+            if x_val and y_val:
+                self.pixelsPerMmY, self.pixelsPerMmZ = self.getCalibrationData(None)
+            logging.getLogger("HWR").debug("CENTRING DEBUG !!!!!!! scale changed to %s" % str(x_val))
+        except Exception as ex:
+            logging.getLogger("HWR").debug("update_scale error: %s" % str(ex))
 
     def zoomMotorPredefinedPositionChanged(self, positionName, offset=None):
         self.emit("zoomMotorPredefinedPositionChanged", (positionName, offset))
@@ -353,11 +358,22 @@ class MD2(Microdiff.Microdiff):
             dead_time * 1000 + servo_time
         )
 
-        # Prepositionning at the center of the grid
-        self.move_motors(mesh_center.as_dict())
+        # Prepositionning at the target start corner of the grid and wait until physically settled
+        target_pos = (
+            mesh_center.as_dict()
+            if hasattr(mesh_center, "as_dict")
+            else dict(mesh_center or {})
+        )
+        clean_target = {k: v for k, v in target_pos.items() if v is not None}
+        self.move_motors(clean_target)
+        gevent.sleep(0.2)
+        self._wait_ready()
 
-        positions = self.get_positions()
-        print("mesh scan method in md2, positions: ",positions)
+        positions = dict(self.get_positions() or {})
+        for k in ("phiy", "phiz", "sampx", "sampy"):
+            if clean_target.get(k) is not None:
+                positions[k] = float(clean_target[k])
+        print("mesh scan method in md2, positions: ", positions)
         #import pdb;pdb.set_trace()
         """
         # TODO the hack below overrides the num_lines from queue entry

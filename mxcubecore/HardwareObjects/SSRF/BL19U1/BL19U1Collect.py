@@ -192,7 +192,11 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         self.move_motors(center_positions)
     
     def _get_mesh_shape(self):
-        selected_shapes = HWR.beamline.sample_view.get_selected_shapes()
+        selected_shapes = [
+            s
+            for s in HWR.beamline.sample_view.get_selected_shapes()
+            if getattr(s, "t", None) == "G"
+        ]
         if selected_shapes:
             return selected_shapes[0].as_dict()
         grids = HWR.beamline.sample_view.get_grids()
@@ -1803,7 +1807,11 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
          - invert direction (boolean)
          此处的shape是从data_collection.py中手动传输过来的
         """
-        selected_shapes = HWR.beamline.sample_view.get_selected_shapes()
+        selected_shapes = [
+            s
+            for s in HWR.beamline.sample_view.get_selected_shapes()
+            if getattr(s, "t", None) == "G"
+        ]
         if selected_shapes:
             shape = selected_shapes[0].as_dict()
         else:
