@@ -222,16 +222,24 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         print("get in do_collect method**************************************")
         if self.current_dc_parameters.get("experiment_type") == "Mesh" and getattr(self, "mesh_range", None):
             h_range_mm = self.mesh_range["horizontal_range"] / 1000.0
+            cell_w_mm = getattr(self, "cell_w_um", 50.0) / 1000.0
             cell_h_mm = getattr(self, "cell_h_um", 50.0) / 1000.0
+            num_cols = getattr(self, "mesh_num_cols", 1)
             num_rows = getattr(self, "mesh_num_rows", 1)
-            v_start_offset_mm = (num_rows - 0.5) * cell_h_mm #落在最底行中心，而非底边框
+            v_start_offset_mm = (num_rows - 0.5) * cell_h_mm  # 落在最底行中心，而非底边框
             motors = self.current_dc_parameters.get("motors")
             if motors:
                 new_motors = dict(motors)
                 if motors.get("phiy") is not None:
-                    new_motors["phiy"] = motors["phiy"] - h_range_mm
-                if motors.get("phiz") is not None:
-                    new_motors["phiz"] = motors["phiz"] + v_start_offset_mm
+                    if num_cols <= 1:
+                        new_motors["phiy"] = motors["phiy"] - 0.5 * cell_w_mm
+                    else:
+                        new_motors["phiy"] = motors["phiy"] - h_range_mm
+                phi_rad = math.radians(float(motors.get("phi", 0.0) or 0.0))
+                if motors.get("sampx") is not None:
+                    new_motors["sampx"] = motors["sampx"] + v_start_offset_mm * math.sin(phi_rad)
+                if motors.get("sampy") is not None:
+                    new_motors["sampy"] = motors["sampy"] + v_start_offset_mm * math.cos(phi_rad)
                 self.current_dc_parameters["motors"] = new_motors
         print("[Data collection info] ,current_dc_parameters of motors: ", self.current_dc_parameters["motors"])
         log = logging.getLogger("user_level_log")
@@ -472,15 +480,19 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                 raise Exception("[COLLECT] Error setting wavelength: %s" % ex)
 
         elif "energy" in self.current_dc_parameters:
-            log.info(
-                "Collection: Setting energy to %.3f",
-                self.current_dc_parameters["energy"],
-            )
             try:
-                self.set_energy(self.current_dc_parameters["energy"])
-                wl = 12.398 / self.current_dc_parameters["energy"]
-                HWR.beamline.detector.set_wavelength(wl)
-
+                target_energy = self.current_dc_parameters["energy"]
+                curr_energy = HWR.beamline.energy.get_value()
+                if curr_energy is None or abs(float(curr_energy) - float(target_energy)) > 0.002:
+                    log.info(
+                        "Collection: Setting energy to %.3f",
+                        target_energy,
+                    )
+                    self.set_energy(target_energy)
+                    wl = 12.398 / target_energy
+                    HWR.beamline.detector.set_wavelength(wl)
+                else:
+                    wl = 12.398 / float(curr_energy)
             except Exception as ex:
                 log.error("Collection: cannot set beamline energy.")
                 logging.getLogger("HWR").error(
@@ -892,7 +904,6 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         logging.getLogger("HWR").debug("[COLLECT] data_collection_hook takes %f s. " %(data_collection_hook_finish))
 
     def get_mesh_num_lines(self):
-        # return self.mesh_num_lines
         return getattr(self, "mesh_num_lines", 1)
 
     def get_mesh_total_nb_frames(self):
@@ -962,36 +973,54 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                 
                 # 2. 获取 Start 值 (兼容 Object 和 Dict)
                 if isinstance(self.mesh_center, dict):
+                    start_phi = self.mesh_center.get('phi', 0.0) or 0.0
                     start_phiy = self.mesh_center.get('phiy', 0)
                     start_phiz = self.mesh_center.get('phiz', 0)
+                    start_sampx = self.mesh_center.get('sampx', 0)
+                    start_sampy = self.mesh_center.get('sampy', 0)
                 else:
+                    start_phi = getattr(self.mesh_center, 'phi', 0.0) or 0.0
                     start_phiy = getattr(self.mesh_center, 'phiy', 0)
                     start_phiz = getattr(self.mesh_center, 'phiz', 0)
+                    start_sampx = getattr(self.mesh_center, 'sampx', 0)
+                    start_sampy = getattr(self.mesh_center, 'sampy', 0)
 
-                # ========================================================
-                # [关键修改] 不再偏移！不再计算几何中心！
-                # 我们认为 start_phiy 就是扫描的起始点
-                # ========================================================
                 h_range_mm = self.mesh_range["horizontal_range"] / 1000.0
+                cell_w_mm = getattr(self, "cell_w_um", 50.0) / 1000.0
                 cell_h_mm = getattr(self, "cell_h_um", 50.0) / 1000.0
+                num_cols = getattr(self, "mesh_num_cols", 1)
                 num_rows = getattr(self, "mesh_num_rows", 1)
                 v_start_offset_mm = (num_rows - 0.5) * cell_h_mm
-                center_phiy = start_phiy - h_range_mm
-                center_phiz = start_phiz + v_start_offset_mm
+
+                phi_rad = math.radians(float(start_phi))
+                # 1D 竖直扫描时 h_range_mm=0，需从左外边缘右移半格对齐到网格中轴（即 2D 最佳点）
+                if num_cols <= 1:
+                    center_phiy = start_phiy - 0.5 * cell_w_mm
+                else:
+                    center_phiy = start_phiy - h_range_mm
+                center_phiz = start_phiz  # 锁定旋转主轴高度不变
+                center_sampx = start_sampx + v_start_offset_mm * math.sin(phi_rad)
+                center_sampy = start_sampy + v_start_offset_mm * math.cos(phi_rad)
 
                 # 6. 赋值回 real_center
                 if isinstance(real_center, dict):
                     real_center['phiy'] = center_phiy
                     real_center['phiz'] = center_phiz
+                    real_center['sampx'] = center_sampx
+                    real_center['sampy'] = center_sampy
                 else:
                     real_center.phiy = center_phiy
                     real_center.phiz = center_phiz
-                
+                    real_center.sampx = center_sampx
+                    real_center.sampy = center_sampy
+
                 # 赋值生效
                 self.mesh_center = real_center
-                
-                logging.getLogger("HWR").info(f"[RasterFix] Target Start Point: Phiy={center_phiy:.4f}, Phiz={center_phiz:.4f}")
 
+                logging.getLogger("HWR").info(
+                    f"[RasterFix] Target Start Point: Phiy={center_phiy:.4f}, Phiz={center_phiz:.4f}, "
+                    f"Sampx={center_sampx:.4f}, Sampy={center_sampy:.4f}"
+                )
             except Exception as e:
                 logging.getLogger("HWR").error(f"[RasterFix] CRITICAL ERROR: {e}")
             
@@ -1119,7 +1148,7 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         success_msg = "Data collection successful"
         if self.current_dc_parameters.get("experiment_type") == "Mesh":
             real_total_frames = getattr(self, "mesh_total_nb_frames", 1)
-            real_num_lines = getattr(self, "mesh_num_lines", 1)
+            real_num_lines = getattr(self, "mesh_num_rows", getattr(self, "mesh_num_lines", 1))
             self.current_dc_parameters["oscillation_sequence"][0]["number_of_images"] = real_total_frames
             self.current_dc_parameters["oscillation_sequence"][0]["number_of_lines"] = real_num_lines
 
@@ -1217,7 +1246,7 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                 # =========================================================
                 try:
                     real_total_frames = getattr(self, "mesh_total_nb_frames", 1)
-                    real_num_lines = getattr(self, "mesh_num_lines", 1)
+                    real_num_lines = getattr(self, "mesh_num_rows", getattr(self, "mesh_num_lines", 1))
                     
                     # 1. 纠正行列数
                     self.current_dc_parameters["oscillation_sequence"][0]["number_of_images"] = real_total_frames
@@ -1442,7 +1471,7 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         ):
             while size1 != os.path.getsize(full_file_path):
                 size1 = os.path.getsize(full_file_path)
-                gevent.sleep(1)
+                gevent.sleep(0.2)
 
 
     def store_image_in_lims(self, frame_number, motor_position_id=None):
@@ -1950,7 +1979,7 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                 ntrigger = self.get_mesh_total_nb_frames()  #这个参数是行*列数
                 nframes_per_trigger = 1  # by definition of Dectris EXTE mode
             else:
-                ntrigger = self.get_mesh_num_lines()
+                ntrigger = getattr(self, "mesh_num_rows", self.get_mesh_num_lines())
 
             # config["nimages"] = round(self.get_mesh_total_nb_frames() / ntrigger);  # TODO restore use of input param nframes_per_trigger when its value is correct
             #改
@@ -2058,7 +2087,7 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
                                                              )
         logging.getLogger("HWR").debug("the config[frame_time]: %d " %(config["frame_time"]))
         is_mesh = self.current_dc_parameters["experiment_type"] == "Mesh"
-        mesh_lines = self.get_mesh_num_lines() if is_mesh else 0
+        mesh_lines = getattr(self, "mesh_num_rows", self.get_mesh_num_lines()) if is_mesh else 0
         return HWR.beamline.detector.prepare_acquisition(0,
                                                          config["omega_start"],
                                                          config["omega_increment"],

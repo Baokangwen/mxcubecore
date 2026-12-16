@@ -465,8 +465,55 @@ class FlexSampleChanger(AbstractSampleChanger.SampleChanger):
         return self.log_filename
 
     def load_sample(self, holder_length, sample_location=None, wait=False):
-        print("进入ActorSampleChanger.py的load_sample函数")
-        self.load(sample_location, wait)
+        print("进入FlexSampleChanger.py的load_sample函数:", sample_location)
+        if not sample_location:
+            return False
+
+        if isinstance(sample_location, str) and ":" in sample_location:
+            basket, pin = sample_location.split(":", 1)
+        else:
+            basket, pin = sample_location[0], sample_location[1]
+        basket, pin = int(basket), int(pin)
+        target_addr = Container.Pin.get_sample_address(basket, pin)
+
+        # 目标样品已在测角仪上时直接返回，避免重复换针
+        loaded = self.get_loaded_sample()
+        if loaded is not None and loaded.get_address() == target_addr:
+            return loaded
+
+        # 等待上一轮机械手彻底回 Ready（防止空针快速跳过时机械手仍在归位）
+        with gevent.Timeout(
+            120, RuntimeError("Timeout waiting for FlexRobot idle before mount")
+        ):
+            while (
+                HWR.beamline.sample_changer_maintenance.running == 1
+                or not self._ready()
+            ):
+                gevent.sleep(0.5)
+
+        # 每满 30 针与网页手动上样保持一致：先卸载并触发下一次关盖循环
+        if self.count >= 30:
+            self.count = 0
+            loaded = self.get_loaded_sample()
+            if loaded is not None:
+                self.unload(loaded.get_address(), True)
+                self.wait_ready(timeout=120)
+                self.change_ifcloseLid_inBeginning_state(True)
+
+        loaded = self.get_loaded_sample()
+        if loaded is None:
+            self.load(target_addr, True)
+        elif loaded.get_address() != target_addr:
+            self.exchange(target_addr, True)
+
+        mounted = self.get_loaded_sample()
+        if mounted is None or mounted.get_address() != target_addr:
+            logging.getLogger("user_level_log").error(
+                f"[FlexSampleChanger] 换样校验失败: 目标={target_addr}, "
+                f"当前={mounted.get_address() if mounted else None}"
+            )
+            return False
+        return mounted
 
     @property
     def ifcloseLid_inBeginning(self):
@@ -504,7 +551,7 @@ class FlexSampleChanger(AbstractSampleChanger.SampleChanger):
         # 清除oldsample 的 loaded属性
         self.get_loaded_sample()._set_loaded(False, True) 
 
-        self.emit("fsmConditionChanged", "sample_mounting_sample_changer", True)
+        self.emit("fsmConditionChanged", "sample_mounting_sample_changer", False)
 
         newBasket = int(newBasket)
         newSample = int(newSample)
@@ -825,12 +872,18 @@ class FlexSampleChanger(AbstractSampleChanger.SampleChanger):
         )
 
     def is_mounted_sample(self, sample):
-        return (
-                self.get_component_by_address(
-                    Container.Pin.get_sample_address(sample[0], sample[1])
-                )
-                == self.get_loaded_sample()
-        )
+      if not sample:
+          return False
+      if isinstance(sample, str) and ":" in sample:
+          basket, pin = sample.split(":", 1)
+      else:
+          basket, pin = sample[0], sample[1]
+      return (
+          self.get_component_by_address(
+              Container.Pin.get_sample_address(int(basket), int(pin))
+          )
+          == self.get_loaded_sample()
+      )
 
     def send_msg_to_statemessage(self, msg):
         HWR.beamline.sample_changer_maintenance.change_message_error(msg)

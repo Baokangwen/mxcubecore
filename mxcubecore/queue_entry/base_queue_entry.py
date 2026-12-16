@@ -848,6 +848,7 @@ def mount_sample(view, data_model, centring_done_cb, async_result):
         if dm is not None:
             if hasattr(sample_mount_device, "__TYPE__"):
                 if sample_mount_device.__TYPE__ in (
+                    "Flex",
                     "Marvin",
                     "PlateManipulator",
                     "Mockup",
