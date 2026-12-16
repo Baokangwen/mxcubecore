@@ -31,17 +31,17 @@ from mxcubecore.HardwareObjects.abstract.AbstractFlux import AbstractFlux
 
 E_CHARGE = 1.602176634e-19  # 元电荷 (C)
 
-# NIST SRD 126 氮气 (Z=7) 质量能量吸收系数 mu_en/rho (cm^2/g)，覆盖 5~20 keV
+# NIST SRD 126 干空气 (Air, Dry near sea level) 质量能量吸收系数 mu_en/rho (cm^2/g)，覆盖 5~20 keV
 # 采用双对数线性插值，在无吸收边的 5~20 keV 区间精度优于 0.1%
-_N2_LOG_E_KEV = [math.log(e) for e in (5.0, 8.0, 10.0, 15.0, 20.0)]
-_N2_LOG_MU_EN_RHO = [math.log(m) for m in (30.86, 7.170, 3.545, 0.9715, 0.3867)]
-_N2_LOG_INTERP = interp1d(
-    _N2_LOG_E_KEV, _N2_LOG_MU_EN_RHO, kind="linear", fill_value="extrapolate"
+_AIR_LOG_E_KEV = [math.log(e) for e in (5.0, 8.0, 10.0, 15.0, 20.0)]
+_AIR_LOG_MU_EN_RHO = [math.log(m) for m in (39.31, 9.446, 4.742, 1.334, 0.5389)]
+_AIR_LOG_INTERP = interp1d(
+    _AIR_LOG_E_KEV, _AIR_LOG_MU_EN_RHO, kind="linear", fill_value="extrapolate"
 )
 
 
 class BL19U1PhotonFlux(AbstractFlux):
-    """基于 I0 电离室实时读数、当前能量与下游 MD2 光阑计算样品位光通量 (ph/s)"""
+    """基于 I0 空气电离室 (ADC IC-500-50) 实时读数、当前能量与下游 MD2 光阑计算样品位光通量 (ph/s)"""
 
     def __init__(self, name):
         super().__init__(name)
@@ -52,9 +52,9 @@ class BL19U1PhotonFlux(AbstractFlux):
         self.dark_offset = 0.030
         self.deadband = 0.015
         self.amplifier_gain = 1.0e6
-        self.chamber_length_cm = 10.0
-        self.w_gas_ev = 34.8
-        self.gas_density = 0.001165
+        self.chamber_length_cm = 5.0
+        self.w_gas_ev = 33.97
+        self.gas_density = 0.001205
         self.calibration_scale = 1.0
         self.aperture_factors = {
             5: 0.002,
@@ -71,9 +71,9 @@ class BL19U1PhotonFlux(AbstractFlux):
         self.dark_offset = float(self.get_property("dark_offset") or 0.030)
         self.deadband = float(self.get_property("deadband") or 0.015)
         self.amplifier_gain = float(self.get_property("amplifier_gain") or 1.0e6)
-        self.chamber_length_cm = float(self.get_property("chamber_length_cm") or 10.0)
-        self.w_gas_ev = float(self.get_property("w_gas_ev") or 34.8)
-        self.gas_density = float(self.get_property("gas_density_g_cm3") or 0.001165)
+        self.chamber_length_cm = float(self.get_property("chamber_length_cm") or 5.0)
+        self.w_gas_ev = float(self.get_property("w_gas_ev") or 33.97)
+        self.gas_density = float(self.get_property("gas_density_g_cm3") or 0.001205)
         self.calibration_scale = float(self.get_property("calibration_scale") or 1.0)
 
         ap_cfg = self.get_property("aperture_factors")
@@ -152,8 +152,8 @@ class BL19U1PhotonFlux(AbstractFlux):
         return 1.0
 
     @staticmethod
-    def _calc_n2_mu_en_rho(energy_kev: float) -> float:
-        log_val = float(_N2_LOG_INTERP(math.log(energy_kev)))
+    def _calc_air_mu_en_rho(energy_kev: float) -> float:
+        log_val = float(_AIR_LOG_INTERP(math.log(energy_kev)))
         return math.exp(log_val)
 
     def calculate_flux(self, raw_voltage=None) -> float:
@@ -172,12 +172,12 @@ class BL19U1PhotonFlux(AbstractFlux):
         if net_voltage <= self.deadband:
             return 0.0
 
-        # 1. 放大器输出净电压 (V) -> 电离电流 (A)
+        # 1. 读数换算为电离电流 (A)
         i_ion = net_voltage / self.amplifier_gain
 
-        # 2. 计算当前能量下氮气电离室吸收比例与光子通量
+        # 2. 计算当前能量下干空气电离室吸收比例与光子通量
         energy_kev = self._get_energy_kev()
-        mu_en = self._calc_n2_mu_en_rho(energy_kev) * self.gas_density
+        mu_en = self._calc_air_mu_en_rho(energy_kev) * self.gas_density
         absorbed_fraction = 1.0 - math.exp(-mu_en * self.chamber_length_cm)
         if absorbed_fraction <= 0.0:
             return 0.0

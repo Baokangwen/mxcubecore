@@ -259,10 +259,14 @@ class BL19U1Workflow(HardwareObject):
             if isinstance(res, (int, float)):
                 dc_params["resolution"] = {"upper": round(float(res), 2)}
 
-            # 复用 _ensure_fileinfo 自动步进 run_number 并避让 /ramdisk 已有文件
+            # 复用 _ensure_fileinfo 将 OSC 隔离到独立 osc/ 子目录并自动避让 /ramdisk 已有文件
             if hasattr(HWR.beamline.xray_centring, "_ensure_fileinfo"):
                 dc_params["fileinfo"] = HWR.beamline.xray_centring._ensure_fileinfo(
-                    dc_params.get("fileinfo"), increment_run=True
+                    dc_params.get("fileinfo"),
+                    increment_run=False,
+                    override_fileinfo=wf_fileinfo,
+                    subdir="osc",
+                    prefix_suffix="",
                 )
             else:
                 fileinfo = dict(dc_params.get("fileinfo") or {})

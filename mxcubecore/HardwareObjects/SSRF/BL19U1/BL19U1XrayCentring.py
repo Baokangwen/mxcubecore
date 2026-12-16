@@ -260,8 +260,9 @@ class BL19U1XrayCentring(AbstractXrayCentring):
             )
             self._trigger_mesh_scan(
                 grid_1d,
-                increment_run=True,
+                increment_run=False,
                 tag="XrayCentring_1D",
+                wf_fileinfo=wf_fileinfo,
                 sample_lims_id=sample_lims_id,
             )
             self._wait_online_processing(timeout=60)
@@ -717,24 +718,47 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         except Exception as ex:
             self.log.warning(f"[XrayCentring] 读取实时分辨率失败: {ex}")
 
-    def _ensure_fileinfo(
-        self, existing_fileinfo, increment_run=False, override_fileinfo=None
-    ):
-        """按队列传入样品路径初始化 fileinfo，换样品时重算 archive 目录与 run_number，并自动避让已有文件"""
-        session = HWR.beamline.session
-        fileinfo = dict(existing_fileinfo or {})
+    _AUTO_SUBDIRS = ("mesh_2d", "mesh_1d", "osc", "mesh")
+    _AUTO_PREFIX_SUFFIXES = ("_2d", "_1d", "_mesh")
 
-        # 判断是否切换到了新样品的目录或前缀
-        dir_changed = bool(
-            override_fileinfo
-            and override_fileinfo.get("directory")
-            and override_fileinfo["directory"] != fileinfo.get("directory")
-        )
-        prefix_changed = bool(
-            override_fileinfo
-            and override_fileinfo.get("prefix")
-            and override_fileinfo["prefix"] != fileinfo.get("prefix")
-        )
+    @classmethod
+    def _strip_auto_subdir(cls, path_str):
+        if not path_str:
+            return path_str
+        norm = os.path.normpath(path_str)
+        if os.path.basename(norm) in cls._AUTO_SUBDIRS:
+            return os.path.dirname(norm)
+        return norm
+
+    @classmethod
+    def _strip_auto_prefix_suffix(cls, prefix):
+        if not prefix:
+            return prefix
+        for sfx in cls._AUTO_PREFIX_SUFFIXES:
+            if prefix.endswith(sfx) and len(prefix) > len(sfx):
+                return prefix[: -len(sfx)]
+        return prefix
+
+    @staticmethod
+    def _sanitize_pilatus_path(path_str):
+        """Pilatus camserver 禁止路径/文件名含冒号或空格，统一清洗避免 illegal file name"""
+        if not path_str:
+            return path_str
+        return str(path_str).replace(":", "-").replace(" ", "_")
+
+    def _ensure_fileinfo(
+        self,
+        existing_fileinfo,
+        increment_run=False,
+        override_fileinfo=None,
+        subdir=None,
+        prefix_suffix="",
+    ):
+        """按队列传入样品路径初始化 fileinfo，支持按 subdir 平级隔离 2D/1D/OSC，并自动避让已有文件"""
+        session = HWR.beamline.session
+        orig_dir = (existing_fileinfo or {}).get("directory")
+        orig_prefix = (existing_fileinfo or {}).get("prefix")
+        fileinfo = dict(existing_fileinfo or {})
 
         if override_fileinfo:
             for k in (
@@ -748,23 +772,47 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 if override_fileinfo.get(k):
                     fileinfo[k] = override_fileinfo[k]
 
-        # 换目录时，如果外部没显式传 archive/process 目录，强制清掉旧值重新计算
-        if dir_changed:
-            if not override_fileinfo.get("archive_directory"):
-                fileinfo.pop("archive_directory", None)
-            if not override_fileinfo.get("process_directory"):
-                fileinfo.pop("process_directory", None)
-
-        # 换目录或换前缀时，如果外部没指定 run_number，重置回 1
-        if (dir_changed or prefix_changed) and not override_fileinfo.get("run_number"):
-            fileinfo["run_number"] = 1
-
         if not fileinfo.get("directory"):
             fileinfo["directory"] = session.get_image_directory()
+
+        # 清洗目录中的非法字符（如 Sample-23:01 -> Sample-23-01），避免 Pilatus 报 illegal file name
+        for path_key in ("directory", "process_directory", "archive_directory"):
+            if fileinfo.get(path_key):
+                fileinfo[path_key] = self._sanitize_pilatus_path(fileinfo[path_key])
+
+        # 始终从样品根目录平级拆分 subdir，防止 mesh_2d/mesh_1d/osc 嵌套
+        if subdir:
+            base_dir = self._strip_auto_subdir(fileinfo["directory"])
+            fileinfo["directory"] = os.path.join(base_dir, subdir)
+            fileinfo.pop("archive_directory", None)
+            if "RAW_DATA" in fileinfo["directory"]:
+                fileinfo.pop("process_directory", None)
+            elif fileinfo.get("process_directory"):
+                fileinfo["process_directory"] = os.path.join(
+                    self._strip_auto_subdir(fileinfo["process_directory"]), subdir
+                )
+
+        dir_changed = bool(fileinfo.get("directory") != orig_dir)
+        if dir_changed and not subdir:
+            if not (override_fileinfo and override_fileinfo.get("archive_directory")):
+                fileinfo.pop("archive_directory", None)
+            if not (override_fileinfo and override_fileinfo.get("process_directory")):
+                fileinfo.pop("process_directory", None)
+
+        raw_prefix = self._sanitize_pilatus_path(fileinfo.get("prefix") or "xray_centring")
+        base_prefix = self._strip_auto_prefix_suffix(raw_prefix)
+        prefix = f"{base_prefix}{prefix_suffix}" if prefix_suffix else base_prefix
+        prefix_changed = bool(prefix != orig_prefix)
+
+        if (dir_changed or prefix_changed) and not (
+            override_fileinfo and override_fileinfo.get("run_number")
+        ):
+            fileinfo["run_number"] = 1
+
         if not fileinfo.get("process_directory"):
-            orig_dir = fileinfo["directory"]
-            if "RAW_DATA" in orig_dir:
-                fileinfo["process_directory"] = orig_dir.replace(
+            orig_d = fileinfo["directory"]
+            if "RAW_DATA" in orig_d:
+                fileinfo["process_directory"] = orig_d.replace(
                     "RAW_DATA", "PROCESSED_DATA", 1
                 )
             else:
@@ -782,7 +830,6 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         run_num = int(fileinfo.get("run_number", 1) or 1)
         if increment_run:
             run_num += 1
-        prefix = fileinfo.get("prefix") or "xray_centring"
         suffix = fileinfo["suffix"]
 
         # 避免同一样品重复跑或跨任务撞上旧 CBF（防止 SimpleDozor / EDNA2 误读残留文件）
@@ -935,10 +982,19 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         if isinstance(res, (int, float)):
             mesh_params["resolution"] = {"upper": round(float(res), 2)}
 
+        if tag == "XrayCentring_2D":
+            scan_subdir, prefix_suffix = "mesh_2d", "_2d"
+        elif tag == "XrayCentring_1D":
+            scan_subdir, prefix_suffix = "mesh_1d", "_1d"
+        else:
+            scan_subdir, prefix_suffix = "mesh", "_mesh"
+
         fileinfo = self._ensure_fileinfo(
             mesh_params.get("fileinfo"),
             increment_run=increment_run,
             override_fileinfo=wf_fileinfo,
+            subdir=scan_subdir,
+            prefix_suffix=prefix_suffix,
         )
         mesh_params["fileinfo"] = fileinfo
 
