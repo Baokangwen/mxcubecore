@@ -1471,7 +1471,7 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         ):
             while size1 != os.path.getsize(full_file_path):
                 size1 = os.path.getsize(full_file_path)
-                gevent.sleep(1)
+                gevent.sleep(0.2)
 
 
     def store_image_in_lims(self, frame_number, motor_position_id=None):

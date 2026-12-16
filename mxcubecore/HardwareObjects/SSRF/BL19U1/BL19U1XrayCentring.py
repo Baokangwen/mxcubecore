@@ -832,26 +832,30 @@ class BL19U1XrayCentring(AbstractXrayCentring):
             run_num += 1
         suffix = fileinfo["suffix"]
 
-        # 避免同一样品重复跑或跨任务撞上旧 CBF（防止 SimpleDozor / EDNA2 误读残留文件）
-        check_dirs = [fileinfo["directory"]]
-        if "RAW_DATA" in fileinfo["directory"]:
-            proposal_user = f"{session.proposal_code}{session.proposal_number}"
-            sub_dir = (
-                fileinfo["directory"].split("RAW_DATA")[1].replace("//", "/").lstrip("/")
-            )
-            ram_dir = (
-                os.path.normpath(os.path.join("/ramdisk", sub_dir))
-                if sub_dir.startswith(proposal_user)
-                else os.path.normpath(os.path.join("/ramdisk", proposal_user, sub_dir))
-            )
-            check_dirs.append(ram_dir)
+        # 避免开扫前 stat 不存在的 /ramdisk 路径触发 NFS 30s 负缓存：
+        # 仅通过内存计数与已存在的 process_directory 记录步进 run_number，绝不提前碰 Pilatus 写盘目录
+        used_runs = getattr(self, "_used_run_numbers", None)
+        if used_runs is None:
+            used_runs = {}
+            self._used_run_numbers = used_runs
+        run_key = (fileinfo["directory"], prefix)
+        if run_key in used_runs and run_num <= used_runs[run_key]:
+            run_num = used_runs[run_key] + 1
 
-        while any(
-            os.path.exists(os.path.join(d, f"{prefix}_{run_num}_10001.{suffix}"))
-            or os.path.exists(os.path.join(d, f"{prefix}_{run_num}_0001.{suffix}"))
-            for d in check_dirs
-        ):
-            run_num += 1
+        proc_dir = fileinfo.get("process_directory")
+        if proc_dir and os.path.isdir(proc_dir):
+            try:
+                existing_proc = set(os.listdir(proc_dir))
+            except OSError:
+                existing_proc = set()
+            while any(
+                (name.startswith("offline_input_") and f"_{prefix}_{run_num}_" in name)
+                or name.startswith(f"xds_{prefix}_{run_num}_")
+                for name in existing_proc
+            ):
+                run_num += 1
+
+        used_runs[run_key] = run_num
 
         fileinfo["prefix"] = prefix
         fileinfo["run_number"] = run_num
