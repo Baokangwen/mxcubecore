@@ -1437,10 +1437,15 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         self.wait_for_file_copied(data_file)  
 
         if not os.path.exists(archive_directory):
+            old_umask = os.umask(0)
             try:
-                os.makedirs(archive_directory, 0o777)
-            except:
-                pass
+                os.makedirs(archive_directory, 0o777, exist_ok=True)
+            finally:
+                os.umask(old_umask)
+        try:
+            os.chmod(archive_directory, 0o777)
+        except Exception:
+            pass
 
         edna2_user = "bl19u1"
         edna2_ip = "10.30.61.207"

@@ -148,7 +148,11 @@ class SimpleDozor(AbstractOnlineProcessing):
             f.write(f"X-ray_wavelength {wave:.3f}\n")
             f.write("fraction_polarization 0.990\n")
             f.write("pixel_min 0\n")
-            f.write("pixel_max 64000\n")
+            f.write("pixel_max 1000000\n")
+            f.write("ix_min 1240\n")
+            f.write("ix_max 1266\n")
+            f.write("iy_min 1246\n")
+            f.write("iy_max 2527\n")
 
             f.write(f"orgx {beam_x:.1f}\n")
             f.write(f"orgy {beam_y:.1f}\n")
@@ -288,9 +292,13 @@ class SimpleDozor(AbstractOnlineProcessing):
 
         # 2. 先等采集端拍完图（_mesh_files_ready 变 True），期间绝对不碰 NFS 路径
         first_img = int(self.params_dict.get("first_image_num", 1))
+        total_imgs = int(self.params_dict.get("images_num", 1))
+        last_img = first_img + max(total_imgs - 1, 0)
         template = str(self.params_dict.get("template", ""))
-        first_file = (
-            template.replace("?????", f"{first_img:05d}")
+
+        # 改为盯最后一张图，确保整组图（特别是 1D 只有 5 张图时）全部落盘
+        last_file = (
+            template.replace("?????", f"{last_img:05d}")
             if "?????" in template
             else template
         )
@@ -310,15 +318,16 @@ class SimpleDozor(AbstractOnlineProcessing):
                     break
                 gevent.sleep(0.1)
 
-        # 拍完后再第一次查询 NFS 文件，不会命中 60 秒负缓存
+        # 拍完后再第一次查询 NFS 文件，等最后一张图存在且文件大小稳定
         logging.getLogger("HWR").info(
-            f"SimpleDozor: Waiting for first image: {first_file}"
+            f"SimpleDozor: Waiting for last image: {last_file}"
         )
         file_wait_start = time.time()
-        while not (os.path.exists(first_file) and os.path.getsize(first_file) > 0):
+        last_size = -1
+        while True:
             if time.time() - file_wait_start > 90:
                 logging.getLogger("HWR").error(
-                    f"SimpleDozor: Timeout waiting for {first_file}"
+                    f"SimpleDozor: Timeout waiting for {last_file}"
                 )
                 self.set_processing_status("Failed")
                 self.started = False
@@ -326,8 +335,12 @@ class SimpleDozor(AbstractOnlineProcessing):
                 if hasattr(self, "done_event") and self.done_event is not None:
                     self.done_event.set()
                 return
+            if os.path.exists(last_file):
+                curr_size = os.path.getsize(last_file)
+                if curr_size > 0 and curr_size == last_size:
+                    break
+                last_size = curr_size
             gevent.sleep(0.2)
-        gevent.sleep(0.05)
 
         # 3. 拍完图后再生成配置文件（此时探测器距离、波长等参数已就位）并构造命令
         try:
@@ -345,13 +358,7 @@ class SimpleDozor(AbstractOnlineProcessing):
                 self.done_event.set()
             return
 
-        cmd = [self.dozor_exec]
-        if is_mesh:
-            cmd.append("-mesh")
-        else:
-            cmd.append("-pall")
-        cmd.append(dat_file)
-
+        cmd = [self.dozor_exec, "-pall", dat_file]
         logging.getLogger("HWR").info(
             f"SimpleDozor: Executing CMD: {' '.join(cmd)}"
         )
@@ -759,17 +766,28 @@ class SimpleDozor(AbstractOnlineProcessing):
                                 total_images = self.params_dict.get("images_num", 0)
 
                                 if 0 <= relative_index < total_images:
-                                    spots = int(listLine[1])
-                                    score = (
-                                        float(listLine[2])
-                                        if len(listLine) > 2
-                                        else 0.0
-                                    )
-                                    resolution = (
-                                        float(listLine[3])
-                                        if len(listLine) > 3
-                                        else 0.0
-                                    )
+                                    if "no results" in line:
+                                        spots = int(listLine[1])
+                                        score = 0.0
+                                        resolution = 50.0
+                                    elif len(listLine) >= 12:
+                                        spots = int(listLine[1])
+                                        main_score = float(listLine[-3])
+                                        spot_score = float(listLine[-2])
+                                        score = max(main_score, spot_score)
+                                        resolution = float(listLine[-1])
+                                    else:
+                                        spots = int(listLine[1])
+                                        score = (
+                                            float(listLine[2])
+                                            if len(listLine) > 2
+                                            else 0.0
+                                        )
+                                        resolution = (
+                                            float(listLine[3])
+                                            if len(listLine) > 3
+                                            else 0.0
+                                        )
 
                                     self.results_raw.setdefault("score", {})[
                                         relative_index

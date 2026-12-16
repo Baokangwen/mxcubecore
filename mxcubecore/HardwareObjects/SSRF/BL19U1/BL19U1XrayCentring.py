@@ -1102,7 +1102,8 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         idx0 = cell_idx - 1
         row = idx0 // num_cols
         col_in_row = idx0 % num_cols
-        col = col_in_row
+        is_zigzag = gd.get("cell_count_fun", "zig-zag") == "zig-zag"
+        col = (num_cols - 1 - col_in_row) if (is_zigzag and row % 2 == 1) else col_in_row
 
         px_per_mm_x, px_per_mm_y = HWR.beamline.diffractometer.get_pixels_per_mm()
         cx = left + (col + 0.5) * (cell_w / 1000.0) * px_per_mm_x
@@ -1128,7 +1129,8 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         idx0 = int(cell_idx) - 1
         row = idx0 // num_cols
         col_in_row = idx0 % num_cols
-        col = col_in_row
+        is_zigzag = gd.get("cell_count_fun", "zig-zag") == "zig-zag"
+        col = (num_cols - 1 - col_in_row) if (is_zigzag and row % 2 == 1) else col_in_row
 
         dx_mm = (col + 0.5) * (cell_w / 1000.0)
         dy_mm = (row + 0.5) * (cell_h / 1000.0)
@@ -1200,8 +1202,13 @@ class BL19U1XrayCentring(AbstractXrayCentring):
           return self._cell_index_to_motor_pos(grid_2d, best_cell)
 
       num_cols = int(gd.get("num_cols", 1) or 1)
+      is_zigzag = gd.get("cell_count_fun", "zig-zag") == "zig-zag"
+
       best_idx0 = int(best_cell) - 1
-      best_r, best_c = best_idx0 // num_cols, best_idx0 % num_cols
+      best_r = best_idx0 // num_cols
+      best_c = best_idx0 % num_cols
+      if is_zigzag and (best_r % 2 == 1):
+          best_c = (num_cols - 1) - best_c
 
       result = getattr(grid_2d, "result", None) or {}
       heatmap = result.get("heatmap", result) if isinstance(result, dict) else {}
@@ -1212,14 +1219,16 @@ class BL19U1XrayCentring(AbstractXrayCentring):
               if score <= 0:
                   continue
               idx0 = int(cell_key) - 1
-              r, c = idx0 // num_cols, idx0 % num_cols
+              r = idx0 // num_cols
+              c = idx0 % num_cols
+              if is_zigzag and (r % 2 == 1):
+                  c = (num_cols - 1) - c
               if abs(r - best_r) <= 1 and abs(c - best_c) <= 1:
                   w_sum += score
                   r_sum += score * r
                   c_sum += score * c
           except Exception:
               continue
-
       if w_sum <= 0:
           return self._cell_index_to_motor_pos(grid_2d, best_cell)
 
