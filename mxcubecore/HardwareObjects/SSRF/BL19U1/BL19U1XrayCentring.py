@@ -117,17 +117,14 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 )
                 try:
                     if diff.get_current_phase() != "Centring":
-                        diff.set_phase("Centring")
-                        if hasattr(diff, "_wait_ready"):
-                            diff._wait_ready(30000)
-                        else:
-                            diff.wait_ready()
+                        diff.set_phase("Centring", wait=True, timeout=60)
                     try:
                         diff.start_auto_sample_centring("LOOP_CENTRING_ONLY")
                     except TypeError:
                         diff.start_auto_sample_centring()
+                    gevent.sleep(0.3)
                     if hasattr(diff, "_wait_ready"):
-                        diff._wait_ready(30000)
+                        diff._wait_ready(60)
                     else:
                         diff.wait_ready()
                     gevent.sleep(0.5)
@@ -135,15 +132,16 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                     self.log.warning(
                         f"[XrayCentring] MD2 光学定心异常，继续尝试 lucid3 定位: {ex}"
                     )
-                    
-            # --- Step 0.5: 显式对齐或校验 phiz 旋转主轴基准 ---
+
+            # --- Step 0.5: 显式对齐 phiz 旋转主轴基准并写入 MD2 定心寄存器 ---
             if self.target_phiz is not None:
                 try:
-                    curr_phiz = self._read_live_motor_positions().get("phiz")
+                    live_pos = self._read_live_motor_positions()
+                    curr_phiz = live_pos.get("phiz")
                     if grid_2d is None:
                         if (
                             curr_phiz is None
-                            or abs(float(curr_phiz) - self.target_phiz) > 0.002
+                            or abs(float(curr_phiz) - self.target_phiz) > 0.0015
                         ):
                             self.user_log.info(
                                 f"[XrayCentring] 对齐 phiz 基准: {curr_phiz} -> {self.target_phiz:.4f} mm"
@@ -153,18 +151,77 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                             self.user_log.info(
                                 f"[XrayCentring] phiz 基准对齐完成，当前回读: {after_phiz}"
                             )
-                    elif (
-                        curr_phiz is not None
-                        and abs(float(curr_phiz) - self.target_phiz) > 0.005
-                    ):
-                        self.user_log.warning(
-                            f"[XrayCentring] 当前手动网格 phiz={curr_phiz:.4f} 与旋转主轴基准 "
-                            f"target_phiz={self.target_phiz:.4f} 偏差较大，360° OSC 可能产生偏心甩尾！"
-                        )
+                        self._save_centring_positions()
+                    else:
+                        # 手动/已有网格模式：将网格记录点与当前电机同步对齐到 target_phiz，
+                        # 并用 sampx/sampy 反向补偿 -d_phiz，使画面中网格对应的样品物理区域保持不变，
+                        # 彻底消除 2D(旧 phiz) 与 1D(target_phiz) 跨步跳变及偏轴甩尾
+                        cp_list = getattr(grid_2d, "cp_list", None) or []
+                        for cp in cp_list:
+                            cp_phiz = getattr(cp, "phiz", None)
+                            if (
+                                cp_phiz is not None
+                                and abs(float(cp_phiz) - self.target_phiz) > 0.0015
+                            ):
+                                d_phiz_cp = self.target_phiz - float(cp_phiz)
+                                phi_cp = float(
+                                    getattr(cp, "phi", None)
+                                    if getattr(cp, "phi", None) is not None
+                                    else (live_pos.get("phi") or 0.0)
+                                )
+                                phi_cp_rad = math.radians(phi_cp)
+                                cp.phiz = round(self.target_phiz, 4)
+                                if getattr(cp, "sampx", None) is not None:
+                                    cp.sampx = round(
+                                        float(cp.sampx)
+                                        - d_phiz_cp * math.sin(phi_cp_rad),
+                                        4,
+                                    )
+                                if getattr(cp, "sampy", None) is not None:
+                                    cp.sampy = round(
+                                        float(cp.sampy)
+                                        - d_phiz_cp * math.cos(phi_cp_rad),
+                                        4,
+                                    )
+
+                        if (
+                            curr_phiz is not None
+                            and abs(float(curr_phiz) - self.target_phiz) > 0.0015
+                        ):
+                            d_phiz_live = self.target_phiz - float(curr_phiz)
+                            curr_phi_rad = math.radians(
+                                float(live_pos.get("phi") or 0.0)
+                            )
+                            align_targets = {"phiz": self.target_phiz}
+                            if live_pos.get("sampx") is not None:
+                                align_targets["sampx"] = round(
+                                    float(live_pos["sampx"])
+                                    - d_phiz_live * math.sin(curr_phi_rad),
+                                    4,
+                                )
+                            if live_pos.get("sampy") is not None:
+                                align_targets["sampy"] = round(
+                                    float(live_pos["sampy"])
+                                    - d_phiz_live * math.cos(curr_phi_rad),
+                                    4,
+                                )
+                            self.user_log.info(
+                                f"[XrayCentring] 手动网格同步对齐 phiz 基准并补偿 sampx/sampy: "
+                                f"{curr_phiz:.4f} -> {self.target_phiz:.4f} mm"
+                            )
+                            self._move_motors_and_confirm(align_targets)
+                        self._save_centring_positions()
                 except Exception as ex:
                     self.log.warning(
                         f"[XrayCentring] 对齐/校验 phiz 基准异常（继续执行）: {ex}"
                     )
+
+            pre_2d_live = self._read_live_motor_positions()
+            pre_2d_pos = {
+                k: pre_2d_live[k]
+                for k in ("phi", "phiy", "phiz", "sampx", "sampy")
+                if pre_2d_live.get(k) is not None
+            }
 
             # --- Step 1: 准备 2D 网格并执行 0° 2D Mesh 扫描 ---
             if grid_2d is None:
@@ -200,8 +257,11 @@ class BL19U1XrayCentring(AbstractXrayCentring):
             best_2d, score_2d = self._find_best_cell(grid_2d)
             if best_2d is None or score_2d <= 0:
                 self.user_log.warning(
-                    "[XrayCentring] 2D 扫描未检测到有效衍射信号 (score=0)。"
+                    "[XrayCentring] 2D 扫描未检测到有效衍射信号 (score=0)，恢复扫描前中心位置。"
                 )
+                if pre_2d_pos:
+                    self._move_motors_and_confirm(pre_2d_pos)
+                    self._save_centring_positions()
                 return None
 
             # --- Step 2: 移动到 2D 最高分点并确认物理到位 ---
@@ -211,6 +271,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 f"[XrayCentring] 2/5 锁定 2D 最佳点 Cell={best_2d} (Score={score_2d:.1f})，移动到位: {pos_2d}"
             )
             self._move_motors_and_confirm(pos_2d)
+            self._save_centring_positions()
 
             # --- Step 3: Phi 旋转 +90° 并确认物理到位 ---
             curr_phi = float(
@@ -272,6 +333,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                     "[XrayCentring] 1D 线扫未检测到有效衍射，移回 2D 中心位置。"
                 )
                 self._move_motors_and_confirm(pos_2d)
+                self._save_centring_positions()
                 return pos_2d
 
             # --- Step 5: 移动到最终 3D 中心并保存 ---
@@ -280,10 +342,13 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 f"[XrayCentring] 5/5 锁定 1D 最佳点 Cell={best_1d} (Score={score_1d:.1f})，移动到最终 3D 中心..."
             )
             self._move_motors_and_confirm(pos_3d)
+            self._save_centring_positions()
 
             if hasattr(HWR.beamline.sample_view, "add_shape_from_mpos"):
                 bx, by = HWR.beamline.beam.get_beam_position_on_screen()
                 HWR.beamline.sample_view.add_shape_from_mpos([pos_3d], (bx, by), "P")
+                if hasattr(sv, "emit"):
+                    sv.emit("shapesChanged")
 
             self.user_log.info(f"[XrayCentring] 三维 X-ray 定心完成！最终位置: {pos_3d}")
             return pos_3d
@@ -352,8 +417,25 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 pass
         return target_phi
 
+    def _save_centring_positions(self):
+        """将当前定心电机坐标写入 MD2 控制器内部寄存器，防止切换 Phase 或开扫时跳回旧保存点"""
+        diff = HWR.beamline.diffractometer
+        if not hasattr(diff, "save_centring_positions"):
+            return
+        try:
+            if hasattr(diff, "_wait_ready"):
+                diff._wait_ready(30)
+            elif hasattr(diff, "wait_ready"):
+                diff.wait_ready()
+            diff.save_centring_positions()
+            self.log.info(
+                f"[XrayCentring] save_centring_positions 已同步至 MD2: {self._read_live_motor_positions()}"
+            )
+        except Exception as ex:
+            self.log.warning(f"[XrayCentring] save_centring_positions 异常: {ex}")
+
     def _move_motors_and_confirm(
-        self, target_dict, tol_mm=0.005, tol_deg=0.2, timeout=30.0
+        self, target_dict, tol_mm=0.0015, tol_deg=0.05, timeout=30.0
     ):
         """
         驱动电机并轮询编码器实际到位：
@@ -383,10 +465,11 @@ class BL19U1XrayCentring(AbstractXrayCentring):
             diff.wait_ready()
 
         deadline = time.time() + float(timeout)
-        retried_phi = False
+        retried_sync = False
+        ready_unsettled_ticks = 0
         while True:
             live_pos = self._read_live_motor_positions()
-            all_settled = True
+            unsettled = {}
             for k, target_val in clean_targets.items():
                 curr_val = live_pos.get(k)
                 if curr_val is None:
@@ -394,26 +477,34 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 if k == "phi":
                     err = abs((float(curr_val) - target_val + 180.0) % 360.0 - 180.0)
                     if err > tol_deg:
-                        all_settled = False
-                        if (
-                            not retried_phi
-                            and getattr(diff, "phiMotor", None) is not None
-                            and (
-                                not hasattr(diff, "get_state")
-                                or diff.get_state() == "Ready"
-                            )
-                        ):
-                            retried_phi = True
-                            diff.phiMotor.set_value(target_val)
+                        unsettled[k] = target_val
                 else:
                     if abs(float(curr_val) - target_val) > tol_mm:
-                        all_settled = False
+                        unsettled[k] = target_val
 
             state_ok = (not hasattr(diff, "get_state")) or (
                 diff.get_state() == "Ready"
             )
-            if all_settled and state_ok:
+            if not unsettled and state_ok:
                 break
+
+            if state_ok and unsettled:
+                ready_unsettled_ticks += 1
+                if not retried_sync and ready_unsettled_ticks >= 2:
+                    retried_sync = True
+                    self.log.info(
+                        f"[XrayCentring] 电机已 Ready 但未进容差，补发一次精修定位: {unsettled}, live={live_pos}"
+                    )
+                    if (
+                        set(unsettled.keys()) == {"phi"}
+                        and getattr(diff, "phiMotor", None) is not None
+                    ):
+                        diff.phiMotor.set_value(unsettled["phi"])
+                    else:
+                        diff.move_sync_motors(unsettled, wait=True)
+            else:
+                ready_unsettled_ticks = 0
+
             if time.time() >= deadline:
                 self.log.warning(
                     f"[XrayCentring] 电机到位确认超时: target={clean_targets}, live={live_pos}"
@@ -1276,7 +1367,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         idx0 = cell_idx - 1
         row = idx0 // num_cols
         col_in_row = idx0 % num_cols
-        is_zigzag = gd.get("cell_count_fun", "zig-zag") == "zig-zag"
+        is_zigzag = (gd.get("cell_count_fun") or "zig-zag") == "zig-zag"
         col = (num_cols - 1 - col_in_row) if (is_zigzag and row % 2 == 1) else col_in_row
 
         px_per_mm_x, px_per_mm_y = self._get_screen_pixels_per_mm()
@@ -1303,7 +1394,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
         idx0 = int(cell_idx) - 1
         row = idx0 // num_cols
         col_in_row = idx0 % num_cols
-        is_zigzag = gd.get("cell_count_fun", "zig-zag") == "zig-zag"
+        is_zigzag = (gd.get("cell_count_fun") or "zig-zag") == "zig-zag"
         col = (num_cols - 1 - col_in_row) if (is_zigzag and row % 2 == 1) else col_in_row
 
         dx_mm = (col + 0.5) * (cell_w / 1000.0)
@@ -1391,7 +1482,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
           return self._cell_index_to_motor_pos(grid_2d, best_cell)
 
       num_cols = int(gd.get("num_cols", 1) or 1)
-      is_zigzag = gd.get("cell_count_fun", "zig-zag") == "zig-zag"
+      is_zigzag = (gd.get("cell_count_fun") or "zig-zag") == "zig-zag"
 
       best_idx0 = int(best_cell) - 1
       best_r = best_idx0 // num_cols

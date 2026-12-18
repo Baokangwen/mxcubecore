@@ -214,6 +214,8 @@ class BL19U1Workflow(HardwareObject):
                 HWR.beamline.xray_centring._move_motors_and_confirm(motor_pos)
             elif init_phi is not None:
                 diff.move_sync_motors({"phi": init_phi}, wait=True)
+            if hasattr(HWR.beamline.xray_centring, "_save_centring_positions"):
+                HWR.beamline.xray_centring._save_centring_positions()
 
             self.user_log.info(
                 f"[{tag}] 2/2 三维定心完成，开始 360° OSC 数据收集: {motor_pos}"
@@ -312,6 +314,8 @@ class BL19U1Workflow(HardwareObject):
                         )
                     else:
                         diff.move_sync_motors({"phi": init_phi}, wait=True)
+                    if hasattr(HWR.beamline.xray_centring, "_save_centring_positions"):
+                        HWR.beamline.xray_centring._save_centring_positions()
                 except Exception as ex:
                     self.log.warning(f"[{tag}] 结束后复位 phi 失败: {ex}")
 

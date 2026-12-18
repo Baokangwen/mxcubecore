@@ -258,8 +258,70 @@ class MD2(Microdiff.Microdiff):
             # Timeout of 15 min
             self._wait_ready(900)
 
-    def wait_ready(self):
-        self._wait_ready(300)
+    def wait_ready(self, timeout=300):
+        self._wait_ready(timeout)
+
+    def wait_phase(self, phase, timeout=60):
+        """等待 MD2 相位切换彻底完成（CurrentPhase 到位且 State 稳定为 Ready）"""
+        deadline = time.time() + float(timeout or 60)
+        while True:
+            curr_phase = self.get_current_phase()
+            is_ready = self._ready()
+            if is_ready and curr_phase == phase:
+                gevent.sleep(0.15)
+                if self._ready() and self.get_current_phase() == phase:
+                    break
+            if time.time() >= deadline:
+                raise RuntimeError(
+                    f"Timeout waiting for MD2 phase {phase} "
+                    f"(current={curr_phase}, state={self.get_state()})"
+                )
+            gevent.sleep(0.15)
+
+    def set_phase(self, phase, wait=False, timeout=None):
+        """同步/异步切换 MD2 相位，修复父类未就绪直接丢弃指令及 wait=True 提前穿透的问题"""
+        pm = getattr(HWR.beamline, "plate_manipulator", None)
+        if pm and getattr(pm, "plate_mode_on", False) and phase in ["BeamLocation"]:
+            logging.getLogger("HWR").warning("Plate mode: cannot change phase to BeamLocation")
+            return
+        if phase not in self.phases:
+            return
+        eff_timeout = timeout or 60
+        self._wait_ready(eff_timeout)
+        if self.get_current_phase() == phase and self._ready():
+            self.current_phase = str(phase)
+            return
+        logging.getLogger("HWR").info(f"[MD2] Switching phase to {phase} (wait={wait})...")
+        self.movePhase(phase)
+        if wait:
+            gevent.sleep(0.3)
+            self.wait_phase(phase, timeout=eff_timeout)
+        self.current_phase = str(phase)
+        self.emit("PhaseChanged", (self.current_phase,))
+
+    def move_sync_motors(self, motors_dict, wait=False, timeout=None):
+        """以 0.1um (%0.4f) 精度同步驱动电机，避免父类 %0.3f 截断误差，并跳过离散 zoom"""
+        in_kappa_mode = self.in_kappa_mode()
+        argin = ""
+        if wait:
+            self._wait_ready(timeout or 30)
+        for motor, position in (motors_dict or {}).items():
+            if position is None:
+                continue
+            if motor == "zoom" or motor not in self.MOTOR_TO_EXPORTER_NAME:
+                continue
+            if not in_kappa_mode and motor in ("kappa", "kappa_phi"):
+                continue
+            name = self.MOTOR_TO_EXPORTER_NAME[motor]
+            argin += "%s=%0.4f;" % (name, float(position))
+        if not argin:
+            return
+
+        self._move_sync_motors(argin)
+
+        if wait:
+            gevent.sleep(0.3)
+            self._wait_ready(timeout or 30)
 
     # def oscilScanMesh(
     #     self,
@@ -389,14 +451,14 @@ class MD2(Microdiff.Microdiff):
         horiz_mm = 0.0 if is_1d_vertical else (mesh_range["horizontal_range"] / 1000.0)
         invert_dir = False if is_1d_vertical else True
 
-        params = "%0.3f\t" % (end - start)
-        params += "%0.3f\t" % horiz_mm
-        params += "%0.3f\t" % (-mesh_range["vertical_range"] / 1000.0)
-        params += "%0.3f\t" % start
-        params += "%0.3f\t" % positions["phiy"]
-        params += "%0.3f\t" % positions["phiz"]
-        params += "%0.3f\t" % positions["sampx"]
-        params += "%0.3f\t" % positions["sampy"]
+        params = "%0.4f\t" % (end - start)
+        params += "%0.4f\t" % horiz_mm
+        params += "%0.4f\t" % (-mesh_range["vertical_range"] / 1000.0)
+        params += "%0.4f\t" % start
+        params += "%0.4f\t" % positions["phiy"]
+        params += "%0.4f\t" % positions["phiz"]
+        params += "%0.4f\t" % positions["sampx"]
+        params += "%0.4f\t" % positions["sampy"]
         params += "%d\t" % num_rows
         params += "%d\t" % mesh_num_lines
         params += "%0.3f\t" % exptime_per_frame  # MD expects time per line

@@ -306,6 +306,21 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
             # if there is a phase change
 
 
+            # 非 Mesh 采集（如 OSC）在拍照及切换 DataCollection 相位前先移到目标定心点并写入 MD2 内部寄存器，
+            # 防止拍照拍在旧位置，也防止后续 set_phase("DataCollection") 把电机拉回旧的 SavedCentringPositions
+            if (
+                self.current_dc_parameters.get("experiment_type") != "Mesh"
+                and not self.helical
+            ):
+                self.move_to_centered_position()
+                try:
+                    HWR.beamline.diffractometer.wait_ready()
+                    HWR.beamline.diffractometer.save_centring_positions()
+                except Exception as ex:
+                    logging.getLogger("HWR").warning(
+                        f"[COLLECT] Pre-snapshot save_centring_positions warning: {ex}"
+                    )
+
             # log.debug("Collection: going to take snapshots...")
             logging.getLogger("HWR").debug("Collection: going to take snapshots...")
             self.x17um_take_crystal_snapshots()
@@ -720,7 +735,17 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
 
         self.move_to_centered_position()            #此处raster scan时，会移动到矩形的第一个位置点
 
-        # HWR.beamline.diffractometer.save_centring_positions();
+        if (
+            self.current_dc_parameters.get("experiment_type") != "Mesh"
+            and not self.helical
+        ):
+            try:
+                HWR.beamline.diffractometer.wait_ready()
+                HWR.beamline.diffractometer.save_centring_positions()
+            except Exception as ex:
+                logging.getLogger("HWR").warning(
+                    f"[COLLECT] Pre-scan save_centring_positions warning: {ex}"
+                )
         if self.current_dc_parameters['take_snapshots']:
             return job_id, distance, _filename_str, transfer_snapshot_args
         return job_id, distance, _filename_str
@@ -1158,7 +1183,8 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
 
         
         self._mesh_files_ready = True
-        # 扫描结束立刻异步切回亮场（Centring 相位），不等 Dozor 算完再开背光
+        gevent.sleep(0)  # 让 SimpleDozor 协程立即被唤醒并行开算
+        # 扫描结束异步启动切回亮场（Centring 相位），与关防护罩、更新 LIMS 并行，最后在下方 wait_phase 严格同步等绿灯
         HWR.beamline.diffractometer.set_phase("Centring", wait=False)
 
         self.emit("collectOscillationFinished", (self.owner, True, success_msg, self.current_dc_parameters.get("collection_id"), self.osc_id, self.current_dc_parameters))
@@ -1174,7 +1200,11 @@ class BL19U1Collect(AbstractCollect, HardwareObject):
         self.ready_event.set()
         self.update_data_collection_in_lims()
 
-        HWR.beamline.diffractometer.wait_ready()
+        if hasattr(HWR.beamline.diffractometer, "wait_phase"):
+            HWR.beamline.diffractometer.wait_phase("Centring", timeout=60)
+        else:
+            gevent.sleep(0.3)
+            HWR.beamline.diffractometer.wait_ready()
         # ==========================================================
         # 🌟 步骤 1：先处理缩略图（利用它自带的 wait_for_file 锁死等待硬盘同步）
         # ==========================================================
