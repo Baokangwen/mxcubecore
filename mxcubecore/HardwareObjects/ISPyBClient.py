@@ -741,7 +741,12 @@ class ISPyBClient(HardwareObject):
         if sessions is None or len(sessions) == 0:
             pass
         else:
-            # Check for today's session
+            # Check for today's session (lock to latest sessionId)
+            sessions = sorted(
+                sessions,
+                key=lambda s: int(s.get("sessionId") or 0) if isinstance(s, dict) else 0,
+                reverse=True,
+            )
             for session in sessions:
                 beamline = session.get("beamlineName") or session.get("beamLineName")
                 raw_start = session.get("startDate")
