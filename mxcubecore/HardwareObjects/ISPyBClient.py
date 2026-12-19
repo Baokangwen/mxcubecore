@@ -743,9 +743,13 @@ class ISPyBClient(HardwareObject):
         else:
             # Check for today's session
             for session in sessions:
-                beamline = session["beamlineName"]
-                start_date = "%s 00:00:00" % session["startDate"].split()[0]
-                end_date = "%s 23:59:59" % session["endDate"].split()[0]
+                beamline = session.get("beamlineName") or session.get("beamLineName")
+                raw_start = session.get("startDate")
+                raw_end = session.get("endDate")
+                if not raw_start or not raw_end:
+                    continue
+                start_date = "%s 00:00:00" % str(raw_start).replace("T", " ").split()[0]
+                end_date = "%s 23:59:59" % str(raw_end).replace("T", " ").split()[0]
                 try:
                     start_struct = time.strptime(start_date, "%Y-%m-%d %H:%M:%S")
                 except ValueError:
