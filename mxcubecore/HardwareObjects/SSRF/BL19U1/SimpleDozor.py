@@ -1,5 +1,6 @@
 import os
 import subprocess
+import math
 import gevent
 from gevent.event import Event
 import logging
@@ -781,9 +782,10 @@ class SimpleDozor(AbstractOnlineProcessing):
                                         resolution = 50.0
                                     elif len(listLine) >= 12:
                                         spots = int(listLine[1])
+                                        int_aver = float(listLine[2])
                                         main_score = float(listLine[-3])
                                         spot_score = float(listLine[-2])
-                                        score = max(main_score, spot_score)
+                                        score = round(spots * math.sqrt(max(int_aver, 0.0)) / 10.0, 2)
                                         resolution = float(listLine[-1])
                                     else:
                                         spots = int(listLine[1])
@@ -830,8 +832,8 @@ class SimpleDozor(AbstractOnlineProcessing):
                                         pending_end = None
                                         gevent.sleep(0)
 
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            logging.getLogger("HWR").warning(f"SimpleDozor parse error: {e}")
             except Exception as e:
                 logging.getLogger("HWR").error(
                     f"SimpleDozor: Monitor loop error: {e}"

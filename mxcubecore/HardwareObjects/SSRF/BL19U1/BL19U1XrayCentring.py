@@ -656,8 +656,8 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 self.log.warning(f"[XrayCentring] lucid3 定位失败 ({status})，回退默认网格。")
                 return fallback
 
-            dx = 2 * s0 - w0
-            dy = 2 * s1 - w1
+            dx = 2 * s1 - w1
+            dy = 2 * s0
             loop_x = float(px + dx)
             loop_y = float(py + dy)
 
@@ -883,8 +883,17 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 center_x, center_y, return_by_names=True
             )
         if self.target_phiz is not None:
-            mpos_top_left["phiz"] = round(self.target_phiz, 4)
-            mpos_center["phiz"] = round(self.target_phiz, 4)
+            for mpos in (mpos_top_left, mpos_center):
+                raw_phiz = mpos.get("phiz")
+                if raw_phiz is not None and abs(float(raw_phiz) - self.target_phiz) > 0.0005:
+                    d_phiz = self.target_phiz - float(raw_phiz)
+                    phi_rad = math.radians(float(mpos.get("phi", 0.0) or 0.0))
+                    if mpos.get("sampx") is not None:
+                        mpos["sampx"] = round(float(mpos["sampx"]) - d_phiz * math.sin(phi_rad), 4)
+                    if mpos.get("sampy") is not None:
+                        mpos["sampy"] = round(float(mpos["sampy"]) - d_phiz * math.cos(phi_rad), 4)
+                mpos["phiz"] = round(self.target_phiz, 4)
+
         beam_info = HWR.beamline.beam.get_beam_info() or {}
         grid = sv.add_shape_from_mpos([mpos_top_left, mpos_center], (left, top), "G")
         grid_props = {
@@ -1168,7 +1177,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
             "dx_mm": horiz_range / 1000.0,
             "dy_mm": vert_range / 1000.0,
             "exp_time": self.exposure_time,
-            "osc_range": 0.0,
+            "osc_range": 0.2,
             "osc_start": start_phi,
         }
 
@@ -1283,7 +1292,7 @@ class BL19U1XrayCentring(AbstractXrayCentring):
                 "kappaStart": 0,
                 "phiStart": 0,
                 "start": start_phi,
-                "range": 0.0,
+                "range": 0.2,
                 "number_of_images": num_cols,
                 "start_image_number": 1,
                 "overlap": 0,
