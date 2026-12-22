@@ -79,8 +79,8 @@ _objects:
     - xml_rpc_server: xml_rpc_server.xml
     # Analysis:
     #- offline_processing: auto_processing.xml
-    - online_processing: bl19u/OnlineProcessing.xml
-    - offline_processing: bl19u/offline-processing.xml
+    - online_processing: bl19u/online_processing.xml
+    - offline_processing: bl19u/offline_processing.xml
     - characterisation: bl19u/characterisation.xml
     
     - xray_centring: bl19u/xray_centring2.yml
