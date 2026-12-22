@@ -129,7 +129,15 @@ def _probe_raw_frame_format(device_uri, default_size, default_mode):
     return dev, default_size, default_mode
 
 
-def poll_image(encoder_input, device_uri, debug, sleep_time, lima_tango_device=None):
+def poll_image(
+    encoder_input,
+    device_uri,
+    debug,
+    sleep_time,
+    lima_tango_device=None,
+    expected_size=None,
+    ffmpeg_proc=None,
+):
     if lima_tango_device is None:
         lima_tango_device = _connect_tango_device(device_uri)
         if lima_tango_device is None:
@@ -144,10 +152,26 @@ def poll_image(encoder_input, device_uri, debug, sleep_time, lima_tango_device=N
     consecutive_errors = 0
 
     while not _STOP_REQUESTED:
+        if ffmpeg_proc is not None and ffmpeg_proc.poll() is not None:
+            logging.getLogger("HWR").warning("FFmpeg exited unexpectedly, will restart.")
+            break
+
         try:
             t0 = time.perf_counter()
             data, width, height, frame_number = get_image(lima_tango_device)
             consecutive_errors = 0
+
+            if expected_size and (str(width), str(height)) != (
+                str(expected_size[0]),
+                str(expected_size[1]),
+            ):
+                logging.getLogger("HWR").info(
+                    "Camera frame size changed %s -> (%s, %s), restarting encoder.",
+                    expected_size,
+                    width,
+                    height,
+                )
+                break
 
             if last_frame_number != frame_number and data:
                 encoder_input.write(data)
@@ -165,7 +189,7 @@ def poll_image(encoder_input, device_uri, debug, sleep_time, lima_tango_device=N
                 dtlist = []
 
         except BrokenPipeError:
-            logging.getLogger("HWR").error("FFmpeg pipe closed, stopping poll_image.")
+            logging.getLogger("HWR").warning("FFmpeg pipe closed, will restart encoder.")
             break
         except Exception as ex:
             consecutive_errors += 1
@@ -347,38 +371,70 @@ if __name__ == "__main__":
     except (IndexError, ValueError, SyntaxError):
         hflip = False
 
-    tango_dev, detected_size, detected_mode = _probe_raw_frame_format(
-        video_device_uri, size, video_mode
-    )
-    size = detected_size
-    video_mode = detected_mode
-
-    # The stream has to exist before encoding it using V4L2, so polling is
-    # started in subprocess
-    if loopback_device:
-        encoder_input = initialize_loopback_device(
-            loopback_device, int(size[0]), int(size[1]), 3
-        )
-        p = Process(
-            target=poll_image, args=(encoder_input, video_device_uri, debug, sleep_time)
-        )
-        p.start()
-
-    relay, ffmpeg = start_video_stream(
-        size, scale, _hash, video_mode, loopback_device, debug, quality, hflip=hflip
-    )
-
-    # Polling started after ffmpeg when using direct pipe as handle
-    # to ffmpeg stdin is needed
+    # Keep relay alive and auto-restart ffmpeg if pipe breaks or camera resolution changes
+    relay = None
+    ffmpeg = None
     try:
-        if not loopback_device:
-            poll_image(
-                ffmpeg.stdin,
-                video_device_uri,
-                debug,
-                sleep_time,
-                lima_tango_device=tango_dev,
+        while not _STOP_REQUESTED:
+            tango_dev, detected_size, detected_mode = _probe_raw_frame_format(
+                video_device_uri, size, video_mode
             )
+            if _STOP_REQUESTED:
+                break
+            cur_size = detected_size
+            cur_mode = detected_mode
+
+            if loopback_device:
+                encoder_input = initialize_loopback_device(
+                    loopback_device, int(cur_size[0]), int(cur_size[1]), 3
+                )
+                p = Process(
+                    target=poll_image,
+                    args=(encoder_input, video_device_uri, debug, sleep_time),
+                )
+                p.start()
+
+            relay, ffmpeg = start_video_stream(
+                cur_size,
+                scale,
+                _hash,
+                cur_mode,
+                loopback_device,
+                debug,
+                quality,
+                hflip=hflip,
+            )
+
+            if not loopback_device:
+                poll_image(
+                    ffmpeg.stdin,
+                    video_device_uri,
+                    debug,
+                    sleep_time,
+                    lima_tango_device=tango_dev,
+                    expected_size=cur_size,
+                    ffmpeg_proc=ffmpeg,
+                )
+            else:
+                while not _STOP_REQUESTED and ffmpeg.poll() is None:
+                    time.sleep(1.0)
+
+            for proc in (ffmpeg, relay):
+                try:
+                    if proc is not None and proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            ffmpeg = None
+            relay = None
+
+            if not _STOP_REQUESTED:
+                logging.getLogger("HWR").info("Restarting video streamer pipeline in 1.0s...")
+                time.sleep(1.0)
     finally:
         for proc in (ffmpeg, relay):
             try:

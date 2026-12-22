@@ -85,5 +85,11 @@ var streamServer = http.createServer( function(request, response) {
 	}
 }).listen(STREAM_PORT);
 
+// Node.js v18+ defaults requestTimeout to 300s (5 min), which kills long-lived ffmpeg HTTP streams.
+streamServer.requestTimeout = 0;
+streamServer.headersTimeout = 0;
+streamServer.keepAliveTimeout = 0;
+streamServer.timeout = 0;
+
 console.log('Listening for incomming MPEG-TS Stream on http://127.0.0.1:'+STREAM_PORT+'/<secret>');
 console.log('Awaiting WebSocket connections on ws://127.0.0.1:'+WEBSOCKET_PORT+'/');
