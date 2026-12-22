@@ -5,6 +5,7 @@
 
 import os
 import fcntl
+import signal
 import subprocess
 import sys
 import time
@@ -15,6 +16,24 @@ import ast
 import statistics
 
 from multiprocessing import Process
+
+_STOP_REQUESTED = False
+_CHILD_PROCESSES = []
+
+
+def _handle_stop_signal(signum, frame):
+    global _STOP_REQUESTED
+    _STOP_REQUESTED = True
+    for proc in list(_CHILD_PROCESSES):
+        try:
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            pass
+
+
+signal.signal(signal.SIGTERM, _handle_stop_signal)
+signal.signal(signal.SIGINT, _handle_stop_signal)
 
 
 def initialize_loopback_device(
@@ -64,41 +83,75 @@ def get_image(lima_tango_device):
     return raw_data, width, height, frame_number
 
 
-def poll_image(encoder_input, device_uri, debug, sleep_time):
+def _connect_tango_device(device_uri):
     from PyTango import DeviceProxy
 
-    connected = False
-    while not connected:
+    while not _STOP_REQUESTED:
         try:
             logging.getLogger("HWR").info("Connecting to %s", device_uri)
-            lima_tango_device = DeviceProxy(device_uri)
-            lima_tango_device.ping()
-
-        except Exception as ex:
-            logging.getLogger("HWR").exception("")
-            logging.getLogger("HWR").info(
-                "Could not connect to %s, retrying ...", device_uri
+            dev = DeviceProxy(device_uri)
+            dev.ping()
+            return dev
+        except Exception:
+            logging.getLogger("HWR").warning(
+                "Could not connect to %s, retrying in 1.0s ...", device_uri
             )
-            connected = False
-            time.sleep(0.2)
-        else:
-            connected = True
+            time.sleep(1.0)
+    return None
+
+
+def _probe_raw_frame_format(device_uri, default_size, default_mode):
+    """Read one frame from Tango to detect actual (width, height) and pixel format."""
+    dev = _connect_tango_device(device_uri)
+    if dev is None:
+        return dev, default_size, default_mode
+
+    for _ in range(10):
+        if _STOP_REQUESTED:
+            break
+        try:
+            data, width, height, _ = get_image(dev)
+            if width > 0 and height > 0 and data:
+                bpp = len(data) // (width * height)
+                if bpp == 3:
+                    pix_fmt = "rgb24"
+                elif bpp == 4:
+                    pix_fmt = "rgba"
+                elif bpp == 1:
+                    pix_fmt = "gray"
+                else:
+                    pix_fmt = default_mode
+                return dev, (str(width), str(height)), pix_fmt
+        except Exception as ex:
+            logging.getLogger("HWR").warning("Probe frame failed: %s", ex)
+        time.sleep(0.2)
+
+    return dev, default_size, default_mode
+
+
+def poll_image(encoder_input, device_uri, debug, sleep_time, lima_tango_device=None):
+    if lima_tango_device is None:
+        lima_tango_device = _connect_tango_device(device_uri)
+        if lima_tango_device is None:
+            return
 
     if isinstance(encoder_input, str):
         encoder_input = open(encoder_input, "wb", 0)
 
-    # sleep_time = lima_tango_device.video_exposure
     last_frame_number = -1
     dtlist = []
-    mean_poll_t = sleep_time
+    mean_poll_t = 0.0
+    consecutive_errors = 0
 
-    while True:
+    while not _STOP_REQUESTED:
         try:
             t0 = time.perf_counter()
             data, width, height, frame_number = get_image(lima_tango_device)
+            consecutive_errors = 0
 
-            if last_frame_number != frame_number:
+            if last_frame_number != frame_number and data:
                 encoder_input.write(data)
+                encoder_input.flush()
                 last_frame_number = frame_number
 
             dt = time.perf_counter() - t0
@@ -111,19 +164,34 @@ def poll_image(encoder_input, device_uri, debug, sleep_time):
 
                 dtlist = []
 
+        except BrokenPipeError:
+            logging.getLogger("HWR").error("FFmpeg pipe closed, stopping poll_image.")
+            break
         except Exception as ex:
-            print(ex)
+            consecutive_errors += 1
+            if consecutive_errors == 1 or consecutive_errors % 10 == 0:
+                logging.getLogger("HWR").error(
+                    "Error polling %s (count=%d): %s", device_uri, consecutive_errors, ex
+                )
+            time.sleep(1.0)
+            if consecutive_errors >= 3:
+                lima_tango_device = _connect_tango_device(device_uri)
+                if lima_tango_device is None:
+                    break
+                consecutive_errors = 0
+                last_frame_number = -1
+            continue
         finally:
             _sleep_time = sleep_time - mean_poll_t
 
-            if _sleep_time < 0:
-                _sleep_time = 0
+            if _sleep_time < 0.005:
+                _sleep_time = 0.005
 
             time.sleep(_sleep_time)
 
 
 def start_video_stream(
-    size, scale, _hash, video_mode, loopback_device=None, debug=False, quality=4
+    size, scale, _hash, video_mode, loopback_device=None, debug=False, quality=4, hflip=False
 ):
     """
     Start encoding with ffmpeg and stream the video with the node
@@ -131,7 +199,7 @@ def start_video_stream(
 
     :param str scale: Video width and height
     :param str _hash: Hash to use for relay
-    :returns: Tupple with the two processes performing streaming and encoding
+    :returns: Tuple with the two processes performing streaming and encoding
     :rtype: tuple
     """
     websocket_relay_js = os.path.join(os.path.dirname(__file__), "websocket-relay.js")
@@ -144,32 +212,39 @@ def start_video_stream(
     relay = subprocess.Popen(
         ["node", websocket_relay_js, _hash, "4041", "4042"], close_fds=True
     )
+    _CHILD_PROCESSES.append(relay)
 
     # Make sure that the relay is running (socket is open)
-    time.sleep(2)
+    time.sleep(1.5)
 
-    size = "%sx%s" % size
-    w, h = scale
+    size_str = "%sx%s" % (str(size[0]).strip(), str(size[1]).strip())
+    w, h = str(scale[0]).strip(), str(scale[1]).strip()
+
+    vf_parts = []
+    if hflip:
+        vf_parts.append("hflip")
+    vf_parts.append("scale=w=%s:h=%s" % (w, h))
+    vf_expr = ",".join(vf_parts)
+
+    pix_fmt = (video_mode or "rgb24").strip()
 
     if not loopback_device:
         ffmpeg_args = [
             "ffmpeg",
             "-fflags",
-            "nobuffer",
-            "-fflags",
-            "discardcorrupt",
+            "nobuffer+discardcorrupt",
             "-flags",
             "low_delay",
             "-f",
             "rawvideo",
             "-pixel_format",
-            "rgb24",
+            pix_fmt,
             "-s",
-            size,
+            size_str,
             "-i",
             "-",
             "-vf",
-            "scale=w=%s:h=%s" % (w, h),
+            vf_expr,
             "-f",
             "mpegts",
             "-b:v", "750000",
@@ -177,25 +252,23 @@ def start_video_stream(
             "-an",
             "-vcodec",
             "mpeg1video",
-            "http://localhost:4041/" + _hash,
+            "http://127.0.0.1:4041/" + _hash,
         ]
     else:
         ffmpeg_args = [
             "ffmpeg",
             "-fflags",
-            "nobuffer",
-            "-fflags",
-            "discardcorrupt",
+            "nobuffer+discardcorrupt",
             "-flags",
             "low_delay",
             "-f",
             "v4l2",
             "-framerate",
-            "30",
+            "20",
             "-i",
             loopback_device,
             "-vf",
-            "scale=w=%s:h=%s" % (w, h),
+            vf_expr,
             "-f",
             "mpegts",
             "-b:v", "750000",
@@ -203,15 +276,16 @@ def start_video_stream(
             "-an",
             "-vcodec",
             "mpeg1video",
-            "http://localhost:4041/" + _hash,
+            "http://127.0.0.1:4041/" + _hash,
         ]
 
     ffmpeg = subprocess.Popen(
         ffmpeg_args, stderr=STDOUT, stdin=subprocess.PIPE, shell=False, close_fds=True
     )
+    _CHILD_PROCESSES.append(ffmpeg)
 
     with open("/tmp/mxcube.pid", "a") as f:
-        f.write("%s %s" % (relay.pid, ffmpeg.pid))
+        f.write("%s %s " % (relay.pid, ffmpeg.pid))
 
     return relay, ffmpeg
 
@@ -227,14 +301,14 @@ if __name__ == "__main__":
     except IndexError:
         size = "-1,-1"
     finally:
-        size = tuple(size.split(","))
+        size = tuple(x.strip() for x in size.split(","))
 
     try:
         scale = sys.argv[3].strip()
     except IndexError:
         scale = "-1,-1"
     finally:
-        scale = tuple(scale.split(","))
+        scale = tuple(x.strip() for x in scale.split(","))
 
     try:
         _hash = sys.argv[4].strip()
@@ -266,6 +340,17 @@ if __name__ == "__main__":
     except IndexError:
         quality = 4
 
+    try:
+        hflip = ast.literal_eval(sys.argv[10].strip())
+    except (IndexError, ValueError, SyntaxError):
+        hflip = False
+
+    tango_dev, detected_size, detected_mode = _probe_raw_frame_format(
+        video_device_uri, size, video_mode
+    )
+    size = detected_size
+    video_mode = detected_mode
+
     # The stream has to exist before encoding it using V4L2, so polling is
     # started in subprocess
     if loopback_device:
@@ -274,13 +359,32 @@ if __name__ == "__main__":
         )
         p = Process(
             target=poll_image, args=(encoder_input, video_device_uri, debug, sleep_time)
-        ).start()
+        )
+        p.start()
 
     relay, ffmpeg = start_video_stream(
-        size, scale, _hash, video_mode, loopback_device, debug, quality
+        size, scale, _hash, video_mode, loopback_device, debug, quality, hflip=hflip
     )
 
     # Polling started after ffmpeg when using direct pipe as handle
     # to ffmpeg stdin is needed
-    if not loopback_device:
-        poll_image(ffmpeg.stdin, video_device_uri, debug, sleep_time)
+    try:
+        if not loopback_device:
+            poll_image(
+                ffmpeg.stdin,
+                video_device_uri,
+                debug,
+                sleep_time,
+                lima_tango_device=tango_dev,
+            )
+    finally:
+        for proc in (ffmpeg, relay):
+            try:
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
