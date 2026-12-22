@@ -223,7 +223,7 @@ def start_video_stream(
     vf_parts = []
     if hflip:
         vf_parts.append("hflip")
-    vf_parts.append("scale=w=%s:h=%s" % (w, h))
+    vf_parts.append("scale=w=%s:h=%s:flags=lanczos" % (w, h))
     vf_expr = ",".join(vf_parts)
 
     pix_fmt = (video_mode or "rgb24").strip()
@@ -247,8 +247,9 @@ def start_video_stream(
             vf_expr,
             "-f",
             "mpegts",
-            "-b:v", "750000",
+            "-b:v", "2000000",
             "-q:v", "%s" % quality,
+            "-bf", "0",
             "-an",
             "-vcodec",
             "mpeg1video",
@@ -264,15 +265,16 @@ def start_video_stream(
             "-f",
             "v4l2",
             "-framerate",
-            "20",
+            "25",
             "-i",
             loopback_device,
             "-vf",
             vf_expr,
             "-f",
             "mpegts",
-            "-b:v", "750000",
+            "-b:v", "2000000",
             "-q:v", "%s" % quality,
+            "-bf", "0",
             "-an",
             "-vcodec",
             "mpeg1video",

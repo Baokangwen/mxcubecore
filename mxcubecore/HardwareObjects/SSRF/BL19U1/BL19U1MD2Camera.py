@@ -55,7 +55,7 @@ class BL19U1MD2Camera(Device):
         self.pollInterval = 60  # ms (~16.7 FPS)
         self._mpeg_scale = 1
         self._debug = False
-        self._quality = 4
+        self._quality = 2
         self._current_stream_size = "-1, -1"
 
         self.image_attr = self.add_channel(
@@ -212,7 +212,7 @@ class BL19U1MD2Camera(Device):
             except Exception:
                 raw_w, raw_h = self.get_width(), self.get_height()
 
-            sleep_sec = max(0.05, float(self.pollInterval) / 1000.0)
+            sleep_sec = max(0.04, float(self.pollInterval) / 1000.0)
 
             try:
                 logging.getLogger("HWR").info(
