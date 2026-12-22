@@ -270,6 +270,7 @@ class SampleView(AbstractSampleView):
         Grid.SHAPE_COUNT = 0
         Line.SHAPE_COUNT = 0
         Point.SHAPE_COUNT = 0
+        self.emit("shapesChanged")
 
     def get_shapes(self):
         """
