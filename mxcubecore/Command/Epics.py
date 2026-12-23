@@ -72,7 +72,6 @@ class EpicsCommand(CommandObject):
         self.pv = epics.PV(pv_name, auto_monitor=self.auto_monitor)
         time.sleep(0.05)
         self.pv_connected = self.pv.connect(timeout=5)
-        value = self.pv.get(5)
         if self.pv_connected:
             self.value_changed(self.pv.get(as_string=self.read_as_str, timeout=5))
         else:
