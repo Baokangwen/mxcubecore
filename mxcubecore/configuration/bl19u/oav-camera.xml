@@ -7,5 +7,5 @@
 <unit>1e-3</unit>
 <GUIstep>90</GUIstep>
 <image_name>001.jpg</image_name>
-    <interval>100</interval>
+    <interval>40</interval>
 </device>
