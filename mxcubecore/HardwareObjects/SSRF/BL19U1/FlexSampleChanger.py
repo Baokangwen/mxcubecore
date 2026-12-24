@@ -365,10 +365,38 @@ class FlexSampleChanger(AbstractSampleChanger.SampleChanger):
             print('taskExceptionRes: ',taskExceptionRes)
             raise Exception("error in task: "+taskExceptionRes)
 
+    def _is_busy_error(self, err):
+        return "robot is busy" in str(err).lower()
+
+    def _send_load_sample_with_retry(self, parm, max_wait=1800):
+        """Send loadSample to FlexRobot; wait and retry if robot reports 'Robot Is busy'."""
+        start_t = gevent.get_hub().loop.now()
+        last_log_t = 0.0
+        while True:
+            self.wait_ready(timeout=max_wait)
+            try:
+                return self._cmdLoadSample(parm)
+            except Exception as ex:
+                if self._is_busy_error(ex):
+                    now_t = gevent.get_hub().loop.now()
+                    if now_t - start_t >= max_wait:
+                        raise RuntimeError(
+                            f"Timeout waiting for FlexRobot busy state to clear: {ex}"
+                        )
+                    if now_t - last_log_t >= 10.0:
+                        status = self._do_getStatus()
+                        logging.getLogger("user_level_log").info(
+                            f"[FlexSampleChanger] 机械手忙碌(Robot Is busy, status={status})，等待就绪后自动重试..."
+                        )
+                        last_log_t = now_t
+                    gevent.sleep(3.0)
+                    continue
+                raise
+
     @if_ErrorCode
     def _do_mount(self, magazine, position,wait=True,timeout=None):
         parm = '1\t'+str(magazine)+'\t'+str(position)
-        res = self._cmdLoadSample(parm)
+        res = self._send_load_sample_with_retry(parm)
         if wait:
             self.wait_centring_ready_when_load(magazine,position,res,timeout)
         return res
@@ -376,9 +404,10 @@ class FlexSampleChanger(AbstractSampleChanger.SampleChanger):
     @if_ErrorCode
     def _do_unmount(self, magazine, position,wait=True,timeout=None):
         parm = '1\t' + str(magazine) + '\t' + str(position)
+        self.wait_ready(timeout=1800)
         res = self._cmdUnLoadSample(parm)
         if wait:
-            self.wait_ready(timeout)
+            self.wait_ready(timeout or 1800)
             self.checkTaskResult(res)
         return res
 
@@ -387,7 +416,7 @@ class FlexSampleChanger(AbstractSampleChanger.SampleChanger):
         print("oldMagazine,oldPosition,NewMagazine,NewPosition:", oldMagazine, oldPosition, newMagazine, newPosition)
         parm = '1\t' + str(newMagazine) + '\t' + str(newPosition)
         print("parm in exchange method and typeof(parm): ",parm,type(parm))
-        res = self._cmdLoadSample(parm)
+        res = self._send_load_sample_with_retry(parm)
         MD2 = HWR.beamline.diffractometer
         print('current phase and state of md2: ', MD2.get_current_phase(), MD2.get_state())
         if wait:
@@ -417,31 +446,68 @@ class FlexSampleChanger(AbstractSampleChanger.SampleChanger):
 
     def _ready(self):
         state = self._do_getState()
-        if state == 'Ready':
-            return True
-        else:
+        if not isinstance(state, str) or state.strip().lower() != "ready":
             return False
+        status = self._do_getStatus()
+        if isinstance(status, str) and status.strip():
+            return status.strip().lower() == "ready"
+        return True
+
+    def _is_target_mounted(self, puck_num, pin_num):
+        pos = self._do_getMountedSamplePosition()
+        if isinstance(pos, (list, tuple)) and len(pos) >= 3:
+            try:
+                return int(pos[1]) == int(puck_num) and int(pos[2]) == int(pin_num)
+            except (TypeError, ValueError):
+                return False
+        return False
 
     def wait_ready(self, timeout=None):
-        if timeout is not None and timeout <= 0:
-            logging.getLogger("HWR").warning(
-                "DEBUG: Strange timeout value passed %s" % str(timeout)
-            )
-            timeout = 30
+        if timeout is None or timeout <= 0:
+            timeout = 1800
+        last_log_t = 0.0
         with gevent.Timeout(
             timeout, RuntimeError("Timeout waiting for FlexRobot to be ready")
         ):
             while not self._ready():
+                now_t = gevent.get_hub().loop.now()
+                if now_t - last_log_t >= 15.0:
+                    state = self._do_getState()
+                    status = self._do_getStatus()
+                    logging.getLogger("user_level_log").info(
+                        f"[FlexSampleChanger] 等待机械手就绪 (state={state}, status={status})..."
+                    )
+                    last_log_t = now_t
+                gevent.sleep(0.5)
+
+    def wait_idle(self, timeout=1800):
+        """Wait for both FlexRobot hardware (state/status == Ready) and maint running flag == 0."""
+        if timeout is None or timeout <= 0:
+            timeout = 1800
+        last_log_t = 0.0
+        with gevent.Timeout(
+            timeout, RuntimeError("Timeout waiting for FlexRobot idle")
+        ):
+            while (
+                HWR.beamline.sample_changer_maintenance.running == 1
+                or not self._ready()
+            ):
+                now_t = gevent.get_hub().loop.now()
+                if now_t - last_log_t >= 15.0:
+                    state = self._do_getState()
+                    status = self._do_getStatus()
+                    logging.getLogger("user_level_log").info(
+                        f"[FlexSampleChanger] 机械手运行/吹干中，等待空闲 (state={state}, status={status}, running={HWR.beamline.sample_changer_maintenance.running})..."
+                    )
+                    last_log_t = now_t
                 gevent.sleep(0.5)
 
     def wait_centring_ready_when_load(self,puck_num,pin_num,task_id,timeout=None):
         MD2 = HWR.beamline.diffractometer
-        timeout = 300
-        if timeout is not None and timeout <= 0:
-            logging.getLogger("HWR").warning(
-                "DEBUG: Strange timeout value passed %s" % str(timeout)
-            )
-            timeout = 30
+        if timeout is None or timeout <= 0:
+            timeout = 1800
+        last_log_t = 0.0
+        ready_mismatch_count = 0
         with gevent.Timeout(
                 timeout, RuntimeError("Timeout waiting for FlexRobot to be ready")
         ):
@@ -449,17 +515,46 @@ class FlexSampleChanger(AbstractSampleChanger.SampleChanger):
 
             while True:
                 load_sample_state = self._cmdGetCurrentLoadSampleState()
-                gevent.sleep(0.3)
-                if load_sample_state == 'on_gonio' and MD2.get_state() =='Ready':
+                target_mounted = self._is_target_mounted(puck_num, pin_num)
+
+                # 只有测角仪上真正换成了目标样品 (puck_num, pin_num) 且 MD2 Ready 才算完成
+                # 防止机械手吹干期间旧样品仍在 on_gonio 导致提前 break
+                if target_mounted and load_sample_state == 'on_gonio' and MD2.get_state() == 'Ready':
                     break
+
                 if self._ready():
                     self.checkTaskResult(task_id)
+                    if self._is_target_mounted(puck_num, pin_num):
+                        # 机械手已回到 Ready 且目标样品已在位，等 MD2 Ready 即可退出
+                        if MD2.get_state() == 'Ready':
+                            break
+                    else:
+                        ready_mismatch_count += 1
+                        if ready_mismatch_count >= 4:
+                            cur_pos = self._do_getMountedSamplePosition()
+                            raise RuntimeError(
+                                f"FlexRobot returned Ready without mounting target {puck_num}:{pin_num} (current={cur_pos})"
+                            )
+                else:
+                    ready_mismatch_count = 0
+                    now_t = gevent.get_hub().loop.now()
+                    if now_t - last_log_t >= 15.0:
+                        status = self._do_getStatus()
+                        logging.getLogger("user_level_log").info(
+                            f"[FlexSampleChanger] 等待上样 {puck_num}:{pin_num} 完成 (status={status}, load_state={load_sample_state})..."
+                        )
+                        last_log_t = now_t
+
+                gevent.sleep(0.5)
 
             res = self._do_getMountedSamplePosition()
-            if res[1]==puck_num and res[2]==pin_num:
+            if isinstance(res, (list, tuple)) and len(res) >= 3 and int(res[1]) == int(puck_num) and int(res[2]) == int(pin_num):
                 print("sample is ready to centring")
             else:
                 self.checkTaskResult(task_id)
+                raise RuntimeError(
+                    f"Mounted sample mismatch after load: expected {puck_num}:{pin_num}, got {res}"
+                )
 
     def get_log_filename(self):
         return self.log_filename
@@ -481,15 +576,8 @@ class FlexSampleChanger(AbstractSampleChanger.SampleChanger):
         if loaded is not None and loaded.get_address() == target_addr:
             return loaded
 
-        # 等待上一轮机械手彻底回 Ready（防止空针快速跳过时机械手仍在归位）
-        with gevent.Timeout(
-            120, RuntimeError("Timeout waiting for FlexRobot idle before mount")
-        ):
-            while (
-                HWR.beamline.sample_changer_maintenance.running == 1
-                or not self._ready()
-            ):
-                gevent.sleep(0.5)
+        # 等待上一轮机械手彻底空闲（支持吹干等长耗时状态）
+        self.wait_idle(timeout=1800)
 
         # 每满 30 针与网页手动上样保持一致：先卸载并触发下一次关盖循环
         if self.count >= 30:
@@ -579,15 +667,13 @@ class FlexSampleChanger(AbstractSampleChanger.SampleChanger):
                 print('_ifcmdSucceeded is false.')
                 self._set_state(AbstractSampleChanger.SampleChangerState.Ready)
                 return
-            elif (type(self._ifcmdSucceeded) is Exception) or (type(self._ifcmdSucceeded) is OSError) or (
-                    type(self._ifcmdSucceeded) is TimeoutError) or (type(self._ifcmdSucceeded) is KeyError) or (
-                    type(self._ifcmdSucceeded) is ConnectionRefusedError) or (
-                    type(self._ifcmdSucceeded) is ConnectionAbortedError) or (
-                    type(self._ifcmdSucceeded) is ConnectionResetError) or (
-                    type(self._ifcmdSucceeded) is BrokenPipeError) or(
-                    type(self._ifcmdSucceeded) is RuntimeError):
-                # 在发生错误后恢复机械手的各种状态
+            elif isinstance(self._ifcmdSucceeded, Exception):
+                # 在发生错误后恢复机械手的各种状态，并与真实在位样品同步
                 print("there is some error with exchange command, start try to restore status")
+                try:
+                    self.synchronize_with_flex()
+                except Exception:
+                    pass
                 self.update_info()
                 self.emit("progressStop", ())
                 self.emit("fsmConditionChanged", "sample_mounting_sample_changer", True)
@@ -699,17 +785,14 @@ class FlexSampleChanger(AbstractSampleChanger.SampleChanger):
                 self._set_state(AbstractSampleChanger.SampleChangerState.Ready)
                 return
 
-            elif (type(self._ifcmdSucceeded) is Exception) or (type(self._ifcmdSucceeded) is OSError) or (
-                    type(self._ifcmdSucceeded) is TimeoutError) or (type(self._ifcmdSucceeded) is KeyError) or (
-                    type(self._ifcmdSucceeded) is ConnectionRefusedError) or (
-                    type(self._ifcmdSucceeded) is ConnectionAbortedError) or (
-                    type(self._ifcmdSucceeded) is ConnectionResetError) or (
-                    type(self._ifcmdSucceeded) is BrokenPipeError) or(
-                    type(self._ifcmdSucceeded) is RuntimeError):
-                # 在发生错误后恢复机械手的各种状态
-                self._selected_sample = -1
-                self._selected_basket = -1
-                self.send_sample_address_to_statemessage()
+            elif isinstance(self._ifcmdSucceeded, Exception):
+                # 在发生错误后恢复机械手的各种状态，并与真实在位样品同步
+                try:
+                    self.synchronize_with_flex()
+                except Exception:
+                    self._selected_sample = -1
+                    self._selected_basket = -1
+                    self.send_sample_address_to_statemessage()
                 self.update_info()
                 self.emit("progressStop", ())
                 self.emit("fsmConditionChanged", "sample_mounting_sample_changer", False)
